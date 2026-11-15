@@ -1,0 +1,49 @@
+[package]
+name = "simply_white_list"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+# All three SQL drivers stay enabled so the codebase remains strictly SQL-agnostic
+# and PostgreSQL/MySQL-ready while keeping SQLite as the zero-config default.
+sea-orm = { version = "2", features = ["sqlx-postgres", "sqlx-mysql", "sqlx-sqlite", "runtime-tokio-rustls", "macros", "with-uuid", "with-chrono"] }
+sea-orm-migration = { version = "2", features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql"] }
+ipnet = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.11"
+hmac = "0.13"
+tower-http = { version = "0.7", features = ["fs", "trace"] }
+hex = "0.4"
+rand = "0.10"
+reqwest = { version = "0.13", features = ["json"] }
+thiserror = "2"
+dotenvy = "0.15"
+# Needed directly to name `log::LevelFilter` in `ConnectOptions::sqlx_logging_level`.
+log = "0.4"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "getrandom"] }
+
+[target.'cfg(all(target_os = "linux", not(target_env = "msvc")))'.dependencies]
+tikv-jemallocator = "0.7"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+oxc_allocator = "=0.158.0"
+oxc_parser = "=0.158.0"
+oxc_span = "=0.158.0"

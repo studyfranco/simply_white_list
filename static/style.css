@@ -1,0 +1,1638 @@
+/* Simply IP Exporter — KDE Plasma-inspired Dark Theme */
+/* Design tokens and component styles harmonized with example/simply_ip_vault and
+   example/simply_hook_executor (byte-identical :root tokens between those two — see
+   AGENT_NOTES.MD). Ported values and class conventions directly, including vault's tab-nav
+   page-separation and div-based modal-overlay mechanism; component set otherwise trimmed to what
+   this crate's simpler two-tier, three-tab dashboard (Endpoints, API Keys, Audit Logs, plus the
+   login screen) actually uses — no IP-group or webhook machinery, which this crate's domain has no
+   equivalent of. */
+
+:root {
+    --bg-main: #232629;
+    --bg-surface: #31363b;
+    --bg-card: #31363b;
+    --bg-input: #17191b;
+    --text-main: #eff0f1;
+    --text-muted: #bdc3c7;
+    --accent: #1cdc9a;
+    --accent-hover: #16b37c;
+    --highlight: #3daee9;
+    --border: #4d5057;
+    --danger: #e74c3c;
+    --danger-hover: #c0392b;
+    --warning: #f39c12;
+    --success: #1cdc9a;
+
+    --radius: 6px;
+    --radius-lg: 10px;
+    --shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
+    --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.4);
+
+    --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
+
+    --transition-fast: 150ms ease;
+    --transition-base: 200ms ease;
+    --transition-slow: 300ms ease;
+
+    /* `.container`'s own padding, factored out to custom properties (2026-09-26) so `.top-bar`
+       below can cancel it out exactly via `calc()` regardless of viewport width — the sticky header
+       needs to extend flush to the container's edges, and hardcoding both sides to the same literal
+       (as this crate did before) silently drifts apart the moment either one changes. Horizontal
+       padding is fluid (`clamp()`), vertical stays fixed — same split `example/simply_hook_executor`
+       uses for its own wide, responsive container. */
+    --container-padding-x: clamp(1rem, 2.5vw, 3rem);
+    --container-padding-y: 1.75rem;
+}
+
+/* ─── Reset & Base ──────────────────────────────────────── */
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+}
+
+body {
+    background-color: var(--bg-main);
+    color: var(--text-main);
+    font-family: var(--font-sans);
+    line-height: 1.6;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+}
+
+@keyframes fadeIn {
+    from {
+        opacity: 0;
+        transform: translateY(6px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+/* ─── Layout ────────────────────────────────────────────── */
+
+.container {
+    /* Widened 1280px → 1800px (2026-09-26), converging with `example/simply_hook_executor`'s own
+       container: at 1280px this dashboard's Endpoints table (8 columns, one of them a full feed
+       URL) had less usable width than its content needed on anything but a narrow window, and on a
+       wide monitor the fixed cap just left the difference as dead space either side rather than
+       giving the table room to breathe. `width: 100%` alongside `max-width` is what makes the cap
+       an upper bound rather than a fixed size — the container still shrinks to fit a narrower
+       viewport instead of forcing horizontal scroll on the whole page. */
+    max-width: min(2400px, 96vw);
+    width: 100%;
+    margin: 0 auto;
+    padding: var(--container-padding-y) var(--container-padding-x);
+    transition: opacity var(--transition-slow);
+}
+
+/* Opacity-only fade — deliberately no `transform` here. A non-`none` `transform` on this
+   container (even transiently, mid-transition) creates a new containing block for any
+   `position: fixed` descendant, including a `.modal-overlay`: it would render pinned to this
+   element's own box instead of the viewport if it were ever opened while this transition is
+   still in flight. */
+.container.hidden {
+    opacity: 0;
+    pointer-events: none;
+    display: block !important;
+}
+
+/* ─── Sticky Top Bar & Tab Navigation ───────────────────── */
+/* example/simply_ip_vault's top-bar also retracts on scroll-down (bindStickyTopBar(), JS-measured)
+   to give the table more room; not ported here — this stays a plain `position: sticky` unit, which
+   keeps the tab row reachable while scrolling without the extra JS/CSS machinery a retract
+   animation needs. */
+.top-bar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background-color: var(--bg-main);
+    /* Cancels `.container`'s own padding via the same custom properties (see `:root`), rather than
+       a hardcoded `-2rem`/`2rem` pair — `--container-padding-x` is now fluid (`clamp()`), so a
+       literal would silently stop matching the moment the viewport crossed a breakpoint. */
+    margin: calc(-1 * var(--container-padding-y)) calc(-1 * var(--container-padding-x)) 0;
+    padding: var(--container-padding-y) var(--container-padding-x) 0;
+    transition: transform var(--transition-base), box-shadow var(--transition-base);
+}
+
+.top-bar.stuck {
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.tab-nav {
+    display: flex;
+    gap: 0.25rem;
+    margin-bottom: 1.5rem;
+    border-bottom: 2px solid var(--border);
+    padding-bottom: 0;
+}
+
+.tab-btn {
+    padding: 0.65rem 1.4rem;
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 0.92rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all var(--transition-base);
+    position: relative;
+    bottom: -2px;
+}
+
+.tab-btn:hover {
+    color: var(--text-main);
+}
+
+.tab-btn.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+}
+
+.tab-panel {
+    display: none;
+}
+
+.tab-panel.active {
+    display: block;
+    animation: fadeIn var(--transition-slow);
+}
+
+/* ─── Auth / Login Screen ────────────────────────────────── */
+
+.login-screen {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background-color: var(--bg-main);
+    z-index: 10000;
+    padding: 1.5rem;
+    transition: opacity var(--transition-slow), visibility var(--transition-slow);
+}
+
+.login-screen.hidden {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    display: flex !important;
+}
+
+.login-card {
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 2.5rem 2rem;
+    width: 100%;
+    max-width: 420px;
+    box-shadow: var(--shadow-lg);
+    text-align: center;
+    animation: fadeIn var(--transition-slow);
+}
+
+.login-card .logo {
+    justify-content: center;
+    margin-bottom: 2rem;
+}
+
+.login-card h2 {
+    font-size: 1.4rem;
+    margin-bottom: 0.5rem;
+}
+
+.login-card .subtitle {
+    margin-bottom: 2rem;
+}
+
+.login-form {
+    text-align: left;
+}
+
+.login-form .form-group {
+    margin-bottom: 1.5rem;
+}
+
+.login-form .btn {
+    width: 100%;
+    margin-top: 0.5rem;
+}
+
+/* ─── Header & Branding ─────────────────────────────────── */
+
+.header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 1.5rem;
+    padding-bottom: 1.5rem;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+    gap: 1rem;
+}
+
+.logo {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+}
+
+.logo-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, var(--accent), var(--highlight));
+    box-shadow: 0 2px 8px rgba(28, 220, 154, 0.3);
+    flex-shrink: 0;
+}
+
+.logo h1 {
+    font-size: 1.6rem;
+    font-weight: 700;
+    background: linear-gradient(90deg, var(--accent), var(--highlight));
+    background-clip: text;
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    letter-spacing: -0.02em;
+}
+
+.header-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+}
+
+/* ─── Cards ─────────────────────────────────────────────── */
+
+.card {
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 1.5rem;
+    margin-bottom: 1.5rem;
+    transition: border-color var(--transition-base);
+}
+
+.card h2 {
+    font-size: 1.15rem;
+    font-weight: 600;
+    margin-bottom: 0.25rem;
+    color: var(--text-main);
+}
+
+.card h2.section-subheading {
+    margin-top: 1.5rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--border);
+    font-size: 0.85rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+}
+
+.subtitle {
+    color: var(--text-muted);
+    font-size: 0.85rem;
+    margin-bottom: 1.25rem;
+}
+
+/* ─── Buttons ───────────────────────────────────────────── */
+
+.btn {
+    padding: 0.6rem 1.2rem;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 0.9rem;
+    font-family: var(--font-sans);
+    transition: all var(--transition-base);
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    line-height: 1.4;
+    white-space: nowrap;
+    background-color: var(--bg-surface);
+    color: var(--text-main);
+}
+
+.btn:hover:not(:disabled) {
+    border-color: var(--accent);
+}
+
+.btn:active {
+    transform: scale(0.97);
+}
+
+.btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+    transform: none;
+}
+
+.btn-primary {
+    background-color: var(--accent);
+    color: #1a1d20;
+    border-color: var(--accent);
+}
+
+.btn-primary:hover:not(:disabled) {
+    background-color: var(--accent-hover);
+    border-color: var(--accent-hover);
+    box-shadow: var(--shadow);
+}
+
+.btn-secondary {
+    background-color: var(--bg-surface);
+    color: var(--text-muted);
+    border-color: var(--border);
+}
+
+.btn-secondary:hover:not(:disabled) {
+    background-color: var(--border);
+    color: var(--text-main);
+}
+
+/* Modal "Cancel": a deliberate bluish-slate theme rather than the generic dark grey of
+   .btn-secondary, so the safe escape hatch reads as its own affordance next to the red confirm
+   button instead of blending into the card background. */
+.btn-cancel {
+    background-color: var(--bg-surface);
+    color: var(--text-muted);
+    border-color: var(--border);
+}
+
+.btn-cancel:hover:not(:disabled) {
+    background-color: var(--border);
+    color: var(--text-main);
+}
+
+.btn-logout {
+    background-color: rgba(231, 76, 60, 0.1);
+    color: var(--danger);
+    border-color: rgba(231, 76, 60, 0.2);
+    font-size: 0.8rem;
+    padding: 0.4rem 0.8rem;
+}
+
+.btn-logout:hover:not(:disabled) {
+    background-color: var(--danger);
+    color: #fff;
+    border-color: var(--danger);
+}
+
+.btn-danger {
+    background-color: var(--danger);
+    color: #fff;
+    border-color: var(--danger);
+}
+
+.btn-danger:hover:not(:disabled) {
+    background-color: var(--danger-hover);
+    border-color: var(--danger-hover);
+    box-shadow: 0 2px 8px rgba(231, 76, 60, 0.35);
+}
+
+.btn-sm {
+    padding: 0.3rem 0.6rem;
+    font-size: 0.8rem;
+}
+
+.btn-icon {
+    background: transparent;
+    border: 1px solid var(--border);
+    cursor: pointer;
+    color: var(--text-muted);
+    font-size: 0.9rem;
+    padding: 0.45rem 0.9rem;
+    border-radius: var(--radius);
+    font-family: var(--font-sans);
+    transition: all var(--transition-base);
+}
+
+.btn-icon:hover:not(:disabled) {
+    background-color: var(--bg-surface);
+    color: var(--text-main);
+    border-color: var(--accent);
+}
+
+.btn-icon:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+}
+
+/* Solid, high-contrast style for the "Delete Selected" batch-action button — deliberately not
+   .btn-danger's translucent tint, which read as too easy to miss for an action this consequential. */
+.btn-batch-delete {
+    background-color: #dc2626;
+    color: #ffffff;
+    font-weight: 600;
+    font-size: 0.8rem;
+    font-family: var(--font-sans);
+    border: none;
+    padding: 6px 14px;
+    border-radius: 6px;
+    cursor: pointer;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+    transition: all var(--transition-base);
+}
+
+.btn-batch-delete:hover:not(:disabled) {
+    background-color: #b91c1c;
+}
+
+.btn-batch-delete:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+}
+
+/* ─── Forms ─────────────────────────────────────────────── */
+
+.form-group {
+    margin-bottom: 1rem;
+}
+
+.form-group label {
+    display: block;
+    color: var(--text-muted);
+    font-size: 0.85rem;
+    font-weight: 500;
+    margin-bottom: 0.35rem;
+}
+
+/* Required-field marker — a `<span class="required-marker">*</span>` inside a label, exactly as
+   example/simply_ip_vault marks its own required admin-form fields.
+   Scoped to its own class rather than a bare `.form-group label span` (which this rule used until
+   2026-08-25): a checkbox picker's `.permissions-grid` living inside a `.form-group` — the Vault
+   Group Access section of the Edit Key modal, and the new endpoint create/edit group pickers —
+   nests its own `<label class="checkbox-container">`s with their own `<span>`s (the `.checkmark`
+   and each option's muted "(id)" suffix) as descendants of that same `.form-group`, and the bare
+   selector matched those too, tinting the checkmark and the id text danger-red instead of leaving
+   them alone. */
+.required-marker {
+    color: var(--danger);
+}
+
+.input-field,
+.select-field {
+    width: 100%;
+    padding: 0.55rem 0.75rem;
+    background-color: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text-main);
+    font-size: 0.9rem;
+    font-family: var(--font-sans);
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.input-field:focus,
+.select-field:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(28, 220, 154, 0.15);
+}
+
+.input-field::placeholder {
+    color: #64686e;
+}
+
+/* A field that's disabled rather than merely read-only (the Master key's Name/scopes in the Edit
+   Key modal) — visually distinct from a normal-but-empty field, not just a slightly duller focus
+   ring the browser default alone doesn't reliably provide. */
+.input-field:disabled,
+.select-field:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.input-field.input-error {
+    border-color: var(--danger);
+    box-shadow: 0 0 0 2px rgba(231, 76, 60, 0.15);
+}
+
+.select-field {
+    cursor: pointer;
+    color-scheme: dark;
+}
+
+/* Inline explanatory note beneath an input. */
+.field-hint {
+    display: block;
+    margin-top: 0.35rem;
+    font-size: 0.75rem;
+    line-height: 1.4;
+    color: var(--text-muted);
+}
+
+.form-group label.checkbox-row,
+.checkbox-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    margin-top: 0.7rem;
+    margin-bottom: 0;
+    color: var(--text-main);
+    font-size: 0.9rem;
+    font-weight: 400;
+    cursor: pointer;
+}
+
+.group-checkbox-grid label.checkbox-row {
+    display: flex;
+    margin-top: 0;
+    padding: 0.45rem 0.7rem;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    transition: border-color var(--transition-fast);
+}
+
+.group-checkbox-grid label.checkbox-row:hover {
+    border-color: var(--accent);
+}
+
+.checkbox-row label {
+    margin: 0;
+    color: var(--text-main);
+    font-size: 0.9rem;
+    font-weight: 400;
+}
+
+/* Any bare <input type="checkbox"> — the filter toggles in the endpoint form, "Can manage keys" in
+   the key form — themed uniformly rather than left as the unstyled UA default. */
+input[type='checkbox'] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 18px;
+    height: 18px;
+    background-color: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    cursor: pointer;
+    position: relative;
+    flex-shrink: 0;
+    vertical-align: middle;
+    transition: all var(--transition-fast);
+}
+
+input[type='checkbox']:hover {
+    border-color: var(--accent);
+}
+
+input[type='checkbox']:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px rgba(28, 220, 154, 0.3);
+}
+
+input[type='checkbox']:checked {
+    background-color: var(--accent);
+    border-color: var(--accent);
+}
+
+input[type='checkbox']:checked::after {
+    content: '';
+    position: absolute;
+    left: 5px;
+    top: 1px;
+    width: 5px;
+    height: 10px;
+    border: solid #1a1d20;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+
+.form-row {
+    display: flex;
+    gap: 0.75rem;
+    align-items: flex-end;
+    flex-wrap: wrap;
+}
+
+.form-group-grow {
+    flex: 1;
+    min-width: 180px;
+}
+
+.form-actions {
+    display: flex;
+    gap: 0.75rem;
+    margin-top: 0.25rem;
+}
+
+/* API Keys tab: two fields (name, bound IPs) side by side above the Can-manage-keys toggle. */
+.form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+}
+
+.permissions-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    padding: 0.75rem 1rem;
+    background-color: var(--bg-surface);
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+}
+
+.permissions-grid .checkbox-container {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding-left: 0;
+    color: var(--text-muted);
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+
+.permissions-grid .checkbox-container:hover {
+    color: var(--text-muted);
+}
+
+.permissions-grid .checkbox-container input[type="checkbox"] {
+    appearance: auto;
+    -webkit-appearance: auto;
+    position: static;
+    opacity: 1;
+    width: 1rem;
+    height: 1rem;
+    accent-color: var(--accent);
+    cursor: pointer;
+}
+
+.permissions-grid .checkbox-container .checkmark {
+    display: none;
+}
+
+/* Custom checkbox with a label baked into one clickable element — used for permission toggles
+   inside a .permissions-grid, as opposed to .checkbox-row's plain adjacent input+label pair. */
+.checkbox-container {
+    display: flex;
+    align-items: center;
+    position: relative;
+    padding-left: 28px;
+    margin-bottom: 0;
+    cursor: pointer;
+    font-size: 0.85rem;
+    color: var(--text-main);
+    user-select: none;
+    transition: color var(--transition-fast);
+}
+
+.checkbox-container:hover {
+    color: var(--accent);
+}
+
+.checkbox-container input {
+    position: absolute;
+    opacity: 0;
+    cursor: pointer;
+    height: 0;
+    width: 0;
+}
+
+.checkmark {
+    position: absolute;
+    top: 50%;
+    left: 0;
+    transform: translateY(-50%);
+    height: 18px;
+    width: 18px;
+    background-color: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    transition: all var(--transition-fast);
+}
+
+.checkbox-container:hover input ~ .checkmark {
+    border-color: var(--accent);
+}
+
+.checkbox-container input:checked ~ .checkmark {
+    background-color: var(--accent);
+    border-color: var(--accent);
+}
+
+.checkmark:after {
+    content: '';
+    position: absolute;
+    display: none;
+    left: 6px;
+    top: 2px;
+    width: 5px;
+    height: 10px;
+    border: solid #1a1d20;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+
+.checkbox-container input:checked ~ .checkmark:after {
+    display: block;
+}
+
+/* Key Reveal Box — the minted-credential display on the API Keys tab. */
+.key-reveal {
+    margin-top: 1rem;
+    padding: 0.85rem 1rem;
+    background-color: rgba(28, 220, 154, 0.08);
+    border: 1px solid rgba(28, 220, 154, 0.25);
+    border-radius: var(--radius);
+}
+
+.key-reveal-label {
+    font-size: 0.8rem;
+    color: var(--accent);
+    font-weight: 600;
+    margin-bottom: 0.4rem;
+}
+
+.key-reveal-value {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 0.85rem;
+    color: var(--text-main);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 0.5rem 0.7rem;
+    background-color: var(--bg-input);
+    border-radius: var(--radius);
+    user-select: all;
+    cursor: text;
+}
+
+.modal-card .key-reveal-value {
+    margin-top: 0.5rem;
+}
+
+.message {
+    margin-top: 0.75rem;
+    padding: 0.6rem 0.85rem;
+    border-radius: var(--radius);
+    font-size: 0.85rem;
+    font-weight: 500;
+}
+
+.message.success {
+    background-color: rgba(28, 220, 154, 0.1);
+    border: 1px solid rgba(28, 220, 154, 0.3);
+    color: var(--accent);
+}
+
+.message.error {
+    background-color: rgba(231, 76, 60, 0.1);
+    border: 1px solid rgba(231, 76, 60, 0.3);
+    color: var(--danger);
+}
+
+/* ─── Data Table ────────────────────────────────────────── */
+
+.table-container {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+    border-radius: var(--radius);
+}
+
+.data-table {
+    width: 100%;
+    /* Gives columns room to breathe before .table-container's overflow-x: auto kicks in, rather
+       than the browser silently squeezing every column illegibly thin on a narrow viewport. */
+    min-width: 640px;
+    border-collapse: collapse;
+    font-size: 0.88rem;
+}
+
+.data-table th {
+    text-align: left;
+    padding: 0.7rem 0.85rem;
+    font-weight: 600;
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    background-color: var(--bg-surface);
+    border-bottom: 2px solid var(--border);
+    white-space: nowrap;
+}
+
+.data-table td {
+    padding: 0.65rem 0.85rem;
+    border-bottom: 1px solid rgba(77, 80, 87, 0.4);
+    color: var(--text-main);
+    vertical-align: middle;
+}
+
+.data-table tbody tr {
+    transition: background-color var(--transition-fast);
+}
+
+.data-table tbody tr:hover {
+    background-color: rgba(255, 255, 255, 0.03);
+}
+
+.data-table tbody tr:last-child td {
+    border-bottom: none;
+}
+
+/* ─── Fixed-Layout Tables ───────────────────────────────── */
+/* Column widths come from <colgroup> rather than content, matching example/simply_ip_vault's own
+   .data-table-fixed — used here for the Audit Logs table, whose Target/Details cells otherwise
+   wrap onto a second line (this crate's target_resource strings, e.g.
+   "endpoint:<uuid> (<name>)", run longer than vault's own short target_address values). Each
+   truncating cell carries the untruncated value in `title`, so it's one hover away. */
+.data-table-fixed {
+    table-layout: fixed;
+    width: 100%;
+}
+
+/* `th` alongside `td` (2026-09-26, was `td`-only): `.data-table th`'s own base rule only sets
+   `white-space: nowrap`, with no `overflow`/`text-overflow` — harmless for a normal auto-layout
+   table, but under `table-layout: fixed` a header wider than its assigned column (a two-word label
+   like "Bound IPs" or "Last Synced" squeezed into a narrow colgroup column, e.g. once the Endpoints
+   table's columns are genuinely tight) has nothing to hide its own overflow, and spills visibly into
+   the neighbouring header cell instead of the neighbour's own text simply wrapping. Truncating the
+   header exactly like its column's body cells is the correct fixed-layout behaviour, not a special
+   case. */
+.data-table-fixed th,
+.data-table-fixed td {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* The action badge must not be squeezed into an unreadable sliver by a long Target/Details cell
+   beside it. Unlike example/simply_ip_vault's own short scope badges (MASTER, READ, WRITE...),
+   this crate's audit action names run long (ENDPOINT_OWNER_REASSIGN is 23 characters) — the
+   Action column is sized to fit the longest one without truncating (truncating an action name
+   specifically loses meaning, e.g. ENDPOINT_CREATE and ENDPOINT_UPDATE would both read
+   "ENDPOINT_..."); this ellipsis is a safety net for anything even longer, not the normal case.
+   `display: inline-block` (overriding `.badge`'s own `inline-flex`) is required for
+   `text-overflow: ellipsis` to have any effect at all — an inline-flex box ignores it entirely,
+   the same gotcha vault's own `.badge-group` truncation rule documents. */
+.data-table-fixed .badge {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+}
+
+/* Endpoints table (2026-09-26): the same fixed-layout/ellipsis treatment as Audit Logs, and for the
+   same reason. A feed URL is a single long, unbroken token — under the old auto-layout table plus
+   `.break-all`, once 8 columns were squeezed into a narrow container the Feed URL column collapsed
+   to only a few px wide and the URL wrapped one character per line down the whole row. `Bound IPs`
+   has the identical failure mode for a long CIDR/hostname list. Fixed-width columns from a
+   `<colgroup>` plus ellipsis truncation (full value one hover away via `title`) bound both.
+   Two cells need to opt out of the blanket `td` rule above:
+
+   - `.name-cell` holds two independently-truncating lines (name, then the muted Vault-groups line)
+     rather than one run of text. The blanket rule's `white-space: nowrap` would force the name and
+     that div onto a single line, and `text-overflow: ellipsis` is unreliable on a cell that mixes a
+     bare text node with a block-level child — so this cell resets to normal flow, and each line
+     truncates itself independently via `.cell-line`.
+   - `.row` (the shared action-button-group class this crate already uses identically in the API
+     Keys table) must never be truncated: `overflow: hidden` would clip a button, not shorten text. */
+.data-table-fixed td.name-cell,
+.data-table-fixed td.row {
+    overflow: visible;
+    white-space: normal;
+    text-overflow: clip;
+}
+
+/* One independently-truncating line within a cell that otherwise needs more than one — see
+   `.name-cell` above. Not folded into `.data-table-fixed td` itself because that rule truncates the
+   whole cell as a unit; this truncates one block-level line within it. */
+.cell-line {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Shown in place of a table body when a fetch yields zero rows, so an empty state reads as "there
+   is genuinely nothing here yet" rather than looking like a loading state that never finished or a
+   layout bug. */
+.table-empty {
+    padding: 2rem 0.85rem;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 0.88rem;
+    font-style: italic;
+}
+
+.list-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 1rem;
+    gap: 0.75rem;
+}
+
+.list-header h2 {
+    margin-bottom: 0;
+}
+
+/* A clean, padded bar around the audit table's filter input + button — matches
+   example/simply_ip_vault's own filter-bar treatment elsewhere (a bordered `--bg-surface` strip)
+   rather than bare, unstyled controls floating in the list-header. */
+.filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    flex: 0 1 auto;
+    min-width: 0;
+    justify-content: flex-end;
+}
+
+.filters .input-field {
+    width: auto;
+    flex: 1 1 220px;
+    min-width: 0;
+}
+
+.filters .select-field {
+    width: auto;
+    flex: 0 1 auto;
+    min-width: 145px;
+    padding: 0.42rem 0.65rem;
+    font-size: 0.85rem;
+}
+
+.admin-section {
+    overflow: hidden;
+}
+
+/* Primary action ("+ Add Endpoint") sits above its table, opposite the empty side — matches
+   example/simply_ip_vault's own `.table-toolbar` above the IP Records table. */
+.table-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-bottom: 1rem;
+}
+
+.table-toolbar h2 {
+    margin-bottom: 0;
+}
+
+.batch-actions {
+    display: flex;
+    justify-content: flex-start;
+    margin-bottom: 0.75rem;
+}
+
+/* The API Keys tab stacks this control beneath the create form and the key-reveal box that
+   appears between them — the extra top margin plus a hairline rule separates the "create" area
+   from the "act on existing rows" area. */
+.batch-actions-keys {
+    margin-top: 1.5rem;
+    padding-top: 1.25rem;
+    border-top: 1px solid var(--border);
+}
+
+/* Explanatory text shown in place of a Master-only field the operator may not use — e.g. the
+   Master key's name/scopes in the Edit Key modal. Styled as guidance rather than an error: nothing
+   has gone wrong, the control simply isn't editable here. */
+.rbac-note {
+    padding: 0.7rem 0.9rem;
+    border-radius: 8px;
+    background-color: rgba(61, 174, 233, 0.07);
+    border: 1px solid rgba(61, 174, 233, 0.22);
+    border-left: 3px solid var(--highlight);
+    color: var(--text-muted);
+    font-size: 0.85rem;
+    line-height: 1.5;
+}
+
+.rbac-note strong {
+    color: var(--text-main);
+}
+
+.rbac-note em {
+    color: var(--highlight);
+    font-style: normal;
+}
+
+/* ─── Pagination ────────────────────────────────────────── */
+
+.pagination {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-top: 1rem;
+    padding-top: 0.75rem;
+}
+
+.pagination #audit-page-indicator {
+    color: var(--text-muted);
+    font-size: 0.85rem;
+    font-weight: 500;
+    min-width: 60px;
+    text-align: center;
+}
+
+.pagination .btn-icon {
+    min-width: 2.25rem;
+}
+
+.row-actions {
+    white-space: nowrap;
+    vertical-align: middle;
+}
+
+.row-actions-group {
+    display: inline-flex;
+    gap: 0.35rem;
+    flex-wrap: nowrap;
+    align-items: center;
+}
+
+.scope-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    align-items: center;
+}
+
+.empty-state {
+    color: var(--text-muted);
+    font-size: 0.88rem;
+    text-align: center;
+    padding: 1.5rem 0;
+}
+
+/* ─── Badges ────────────────────────────────────────────── */
+
+.badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.2rem 0.6rem;
+    border-radius: 100px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    line-height: 1.4;
+}
+
+/* RBAC tier badges — Master / Parent / Daughter. Coloured by authority
+   rather than by mood, identical to simply_ip_sync. */
+.badge-tier {
+    background-color: rgba(189, 195, 199, 0.1);
+    color: var(--text-muted);
+    border: 1px solid var(--border);
+}
+
+.badge-tier-master,
+.badge-tier.badge-master {
+    background-color: rgba(28, 220, 154, 0.15);
+    color: var(--accent);
+    border: 1px solid rgba(28, 220, 154, 0.4);
+}
+
+.badge-tier-parent,
+.badge-tier.badge-parent {
+    background-color: rgba(61, 174, 233, 0.14);
+    color: var(--highlight);
+    border: 1px solid rgba(61, 174, 233, 0.4);
+}
+
+.badge-tier-daughter,
+.badge-tier.badge-daughter {
+    background-color: rgba(189, 195, 199, 0.1);
+    color: var(--text-muted);
+    border: 1px solid var(--border);
+}
+
+/* Granted rights badge — matches simply_ip_sync. */
+.badge-scope {
+    background-color: rgba(28, 220, 154, 0.1);
+    color: var(--accent);
+    border: 1px solid rgba(28, 220, 154, 0.25);
+    text-transform: none;
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+}
+
+.badge-scope-master {
+    background-color: rgba(231, 76, 60, 0.16);
+    color: #ff7b6b;
+    border: 1px solid rgba(231, 76, 60, 0.45);
+    text-transform: none;
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+}
+
+/* System settings key-value grid */
+.kv-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 0.75rem;
+    margin-bottom: 1rem;
+}
+
+.kv-item {
+    background-color: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 0.6rem 0.85rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-width: 0;
+}
+
+.kv-key {
+    color: var(--text-muted);
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.kv-value {
+    font-weight: 500;
+    word-break: break-word;
+}
+
+.badge-success {
+    background-color: rgba(34, 197, 94, 0.15);
+    color: #4ade80;
+    border-color: rgba(34, 197, 94, 0.3);
+}
+
+.badge-timeout {
+    background-color: rgba(239, 68, 68, 0.15);
+    color: #f87171;
+    border-color: rgba(239, 68, 68, 0.3);
+}
+
+/* ─── Toast Notifications ───────────────────────────────── */
+
+.toast-container {
+    position: fixed;
+    bottom: 1.5rem;
+    right: 1.5rem;
+    z-index: 9999;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    pointer-events: none;
+}
+
+.toast {
+    padding: 0.85rem 1.25rem;
+    border-radius: var(--radius);
+    background-color: var(--bg-card);
+    color: var(--text-main);
+    box-shadow: var(--shadow-lg);
+    border-left: 4px solid var(--accent);
+    transform: translateX(120%);
+    opacity: 0;
+    transition: all var(--transition-slow);
+    pointer-events: auto;
+    font-size: 0.88rem;
+    max-width: 380px;
+}
+
+.toast.visible {
+    transform: translateX(0);
+    opacity: 1;
+}
+
+.toast-success {
+    border-left-color: var(--success);
+    background-color: rgba(28, 220, 154, 0.1);
+}
+
+.toast-error {
+    border-left-color: var(--danger);
+    background-color: rgba(231, 76, 60, 0.12);
+    color: #ffd9d3;
+}
+
+/* ─── Modals ────────────────────────────────────────────── */
+/* Ported from example/simply_ip_vault's own div-based .modal-overlay/.modal-card mechanism —
+   plain elements shown/hidden by toggling `.hidden`, closed on backdrop click or Escape (wired in
+   app.js), rather than the native <dialog> element this crate used before. See AGENT_NOTES.MD for
+   the earlier native-<dialog> attempt and why it was replaced. */
+.modal-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background-color: rgba(0, 0, 0, 0.55);
+    z-index: 20000;
+    padding: 1.5rem;
+    transition: opacity var(--transition-slow), visibility var(--transition-slow);
+}
+
+.modal-overlay.hidden {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    display: flex !important;
+}
+
+.modal-card {
+    width: 100%;
+    max-width: clamp(520px, 46vw, 860px);
+    background-color: var(--bg-card);
+    color: var(--text-main);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 1.5rem;
+    box-shadow: var(--shadow-lg);
+    animation: fadeIn var(--transition-slow);
+}
+
+#secret-reveal-modal .modal-card {
+    max-width: clamp(580px, 48vw, 860px);
+}
+
+#create-key-modal .modal-card-form,
+#edit-key-modal .modal-card-form,
+#create-endpoint-modal .modal-card-form,
+#edit-endpoint-modal .modal-card-form {
+    max-width: clamp(620px, 56vw, 960px);
+}
+
+.modal-card h3 {
+    font-size: 1.1rem;
+    font-weight: 600;
+    margin-bottom: 0.75rem;
+}
+
+.modal-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+}
+
+.btn-modal-close {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    font-size: 1.5rem;
+    line-height: 1;
+    padding: 0 0.25rem;
+    cursor: pointer;
+    border-radius: var(--radius);
+    transition: color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.btn-modal-close:hover {
+    color: var(--text-main);
+    background-color: rgba(255, 255, 255, 0.06);
+}
+
+.btn-modal-close:focus-visible {
+    outline: 2px solid var(--highlight);
+    outline-offset: 2px;
+}
+
+/* A modal that holds a form (the reassignment dialog) scrolls inside the card on a short window
+   rather than overflowing the viewport. */
+.modal-card-form {
+    max-width: clamp(600px, 56vw, 960px);
+    max-height: calc(100vh - 3rem);
+    overflow-y: auto;
+}
+
+.modal-card ul {
+    margin: 0 0 1rem;
+    padding-left: 1.25rem;
+    font-size: 0.88rem;
+    color: var(--text-muted);
+}
+
+.modal-card li {
+    margin-bottom: 0.25rem;
+}
+
+.modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.75rem;
+}
+
+/* ─── Utility Classes ───────────────────────────────────── */
+
+.hidden {
+    display: none !important;
+}
+
+.text-muted {
+    color: var(--text-muted);
+}
+
+.text-danger {
+    color: var(--danger);
+}
+
+.text-sm {
+    font-size: 0.8rem;
+}
+
+.font-mono {
+    font-family: var(--font-mono);
+}
+
+/* Only for a genuinely long, unbroken token (a feed URL, a minted API key/secret) that would
+   otherwise overflow its container — NOT the default for every .font-mono use. Applied to
+   .font-mono alone, this same rule used to break short identifiers like ENDPOINT_UPDATE into
+   "ENDPOINT_UPDAT" + "E" mid-word the moment their column got narrow. */
+.break-all {
+    word-break: break-all;
+}
+
+.row {
+    display: flex;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+.mt-2 {
+    margin-top: 0.5rem;
+}
+
+.mt-4 {
+    margin-top: 1rem;
+}
+
+.mb-4 {
+    margin-bottom: 1rem;
+}
+
+/* ─── Responsive ─────────────────────────────────────────── */
+
+@media (max-width: 900px) {
+    /* An intermediate step before the mobile rewrite below — `clamp()` already shrinks the
+       container's own horizontal padding smoothly down to this point, but the Endpoints table's
+       8 columns (colgroup widths sized for the 1800px cap) still need explicit relief once the
+       viewport itself gets this narrow, or several columns start fighting `table-layout: fixed`
+       for the same shrinking space. Scrolls horizontally within `.table-container` instead. */
+    #tab-endpoints .data-table-fixed {
+        min-width: 900px;
+    }
+}
+
+@media (max-width: 640px) {
+    /* Overriding the custom properties (not `.container.padding` directly) is what keeps `.top-bar`
+       in sync automatically — it cancels whatever these two currently resolve to via `calc()`. */
+    :root {
+        --container-padding-x: 1rem;
+        --container-padding-y: 1rem;
+    }
+
+    .header {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+
+    .header-right {
+        flex-wrap: wrap;
+        gap: 0.5rem;
+    }
+
+    .tab-nav {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        max-width: 100%;
+        scrollbar-width: none;
+    }
+
+    .tab-nav::-webkit-scrollbar {
+        display: none;
+    }
+
+    .tab-btn {
+        flex: 0 0 auto;
+        white-space: nowrap;
+        padding: 0.55rem 0.85rem;
+        font-size: 0.85rem;
+    }
+
+    .card {
+        padding: 1rem;
+    }
+
+    .form-group-grow {
+        min-width: 0;
+        flex: 1 1 100%;
+    }
+
+    .copy-row {
+        flex-wrap: wrap;
+    }
+
+    .copy-row .input-field {
+        min-width: 0;
+        flex: 1 1 200px;
+    }
+
+    .probe-status-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* ─── Harmonized Audit Log Action Badges ─────────────────── */
+.badge-action-create,
+.badge-success {
+    background-color: rgba(34, 197, 94, 0.15);
+    color: #4ade80;
+    border: 1px solid rgba(34, 197, 94, 0.35);
+}
+
+.badge-action-delete,
+.badge-danger {
+    background-color: rgba(239, 68, 68, 0.15);
+    color: #f87171;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.badge-action-update,
+.badge-warning {
+    background-color: rgba(245, 158, 11, 0.15);
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.badge-action-execute,
+.badge-info,
+.badge-highlight {
+    background-color: rgba(59, 130, 246, 0.15);
+    color: #60a5fa;
+    border: 1px solid rgba(59, 130, 246, 0.35);
+}
+
+.badge-action-auth {
+    background-color: rgba(168, 85, 247, 0.15);
+    color: #c084fc;
+    border: 1px solid rgba(168, 85, 247, 0.35);
+}
+
+/* ─── Simply White List Extensions ──────────────────────── */
+
+.visitor-shell {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.5rem;
+}
+
+.visitor-card {
+    width: 100%;
+    max-width: 560px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 2rem;
+    box-shadow: var(--shadow-lg);
+    animation: fadeIn var(--transition-base);
+}
+
+.probe-status-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 0.75rem;
+    margin: 1rem 0 1.25rem;
+}
+
+.probe-chip {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 0.75rem 0.9rem;
+    font-size: 0.85rem;
+}
+
+.probe-chip-label {
+    color: var(--text-muted);
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 0.25rem;
+}
+
+.probe-chip-value {
+    font-family: var(--font-mono);
+    font-size: 0.85rem;
+    overflow-wrap: anywhere;
+    word-break: normal;
+}
+
+.welcome-banner {
+    background: rgba(28, 220, 154, 0.1);
+    border: 1px solid rgba(28, 220, 154, 0.45);
+    border-radius: var(--radius);
+    padding: 1rem 1.15rem;
+    margin-top: 1rem;
+    white-space: pre-wrap;
+    line-height: 1.55;
+}
+
+.copy-row {
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+}
+
+.copy-row .input-field {
+    flex: 1;
+    font-family: var(--font-mono);
+    font-size: 0.85rem;
+}
+
+.group-pill-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+}
+
+.group-checkbox-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 0.5rem;
+    margin-top: 0.35rem;
+}
+
+.textarea-field {
+    width: 100%;
+    min-height: 82px;
+    padding: 0.6rem 0.8rem;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text-main);
+    font-family: var(--font-sans);
+    font-size: 0.92rem;
+    resize: vertical;
+}
+
+.textarea-field:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.form-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+}
+
+.badge-info {
+    background-color: rgba(61, 174, 233, 0.14);
+    color: var(--highlight);
+    border: 1px solid rgba(61, 174, 233, 0.4);
+}
+
+.badge-warning {
+    background-color: rgba(243, 156, 18, 0.16);
+    color: #fbbf24;
+    border: 1px solid rgba(243, 156, 18, 0.4);
+}
+
+.badge-danger {
+    background-color: rgba(231, 76, 60, 0.16);
+    color: #f87171;
+    border: 1px solid rgba(231, 76, 60, 0.4);
+}
+
+.badge-highlight {
+    background-color: rgba(28, 220, 154, 0.15);
+    color: var(--accent);
+    border: 1px solid rgba(28, 220, 154, 0.4);
+}

@@ -1,0 +1,58 @@
+services:
+  simply-white-list:
+    build: .
+    container_name: simply-white-list
+    restart: unless-stopped
+    ports:
+      - "3004:3004"
+    volumes:
+      - ./data:/app/data
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3004"
+      DATABASE_URL: "sqlite:///app/data/simply_white_list.db?mode=rwc"
+      STATIC_DIR: "/app/static"
+      RUST_LOG: "${RUST_LOG:-info,simply_white_list=info}"
+      TZ: "${TZ:-Europe/Paris}"
+
+      # Recommended: 32+ char passphrase or 64-hex key for XChaCha20-Poly1305 encryption at rest.
+      WHITELIST_ENCRYPTION_KEY: "${WHITELIST_ENCRYPTION_KEY:-}"
+
+      # Linked simply_ip_vault instance (CANONICAL_V1 credentials from Vault)
+      VAULT_BASE_URL: "${VAULT_BASE_URL:-http://simply-ip-vault:3000}"
+      VAULT_API_KEY: "${VAULT_API_KEY:-}"
+      VAULT_SIGNING_SECRET: "${VAULT_SIGNING_SECRET:-}"
+      VAULT_TIMEOUT_SECONDS: "${VAULT_TIMEOUT_SECONDS:-10}"
+      VAULT_DELETE_HARD: "${VAULT_DELETE_HARD:-false}"
+
+      # Optional dual-stack IPv4 + IPv6 detection endpoints (leave unset to use direct request IP)
+      IPV4_PROBE_URL: "${IPV4_PROBE_URL:-}"
+      IPV6_PROBE_URL: "${IPV6_PROBE_URL:-}"
+      PROBE_ALLOWED_ORIGIN: "${PROBE_ALLOWED_ORIGIN:-*}"
+      PROBE_TOKEN_TTL_SECONDS: "${PROBE_TOKEN_TTL_SECONDS:-120}"
+      PROBE_SIGNING_SECRET: "${PROBE_SIGNING_SECRET:-}"
+
+      # Link lifetime and usage policy
+      DEFAULT_LINK_TTL_HOURS: "${DEFAULT_LINK_TTL_HOURS:-24}"
+      MAX_LINK_TTL_HOURS: "${MAX_LINK_TTL_HOURS:-72}"
+      DEFAULT_LINK_MAX_USES: "${DEFAULT_LINK_MAX_USES:-1}"
+      MAX_LINK_MAX_USES: "${MAX_LINK_MAX_USES:-1}"
+
+      # IP whitelist grant retention (0 = infinite; N >= 1 = N days + until daily cleanup time)
+      DEFAULT_WHITELIST_DURATION_DAYS: "${DEFAULT_WHITELIST_DURATION_DAYS:-1}"
+      MAX_WHITELIST_DURATION_DAYS: "${MAX_WHITELIST_DURATION_DAYS:-0}"
+      WHITELIST_CLEANUP_HOUR: "${WHITELIST_CLEANUP_HOUR:-5}"
+      WHITELIST_CLEANUP_MINUTE: "${WHITELIST_CLEANUP_MINUTE:-0}"
+      MASTER_BYPASS_LINK_LIMITS: "${MASTER_BYPASS_LINK_LIMITS:-false}"
+
+      # Reverse proxy / bootstrap tuning
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-}"
+      BOOTSTRAP_SUBNET: "${BOOTSTRAP_SUBNET:-}"
+      INITIAL_MASTER_KEY: "${INITIAL_MASTER_KEY:-}"
+      INITIAL_MASTER_SIGNING_SECRET: "${INITIAL_MASTER_SIGNING_SECRET:-}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3004/ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

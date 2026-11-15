@@ -1,0 +1,137 @@
+//! `simply_white_list` library root: configuration, router assembly, RBAC API, daily Vault
+//! expiration cleanup, and public IP probe / whitelist link registration engine.
+
+#![warn(missing_docs)]
+
+pub mod api;
+pub mod bound_ips;
+pub mod cleanup;
+pub mod config;
+pub mod crypto;
+pub mod db;
+pub mod dns_cache;
+pub mod entities;
+pub mod error;
+pub mod extract;
+pub mod ip_detect;
+pub mod master;
+pub mod middleware;
+pub mod migration;
+pub mod replay;
+pub mod state;
+pub mod vault_client;
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::middleware as axum_mw;
+use axum::routing::{delete, get, options, patch, post};
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::trace::TraceLayer;
+
+use crate::config::Config;
+use crate::crypto::SecretCipher;
+use crate::master::{BootstrappedMaster, verify_and_bootstrap_master};
+use crate::state::AppState;
+use crate::vault_client::VaultClient;
+
+/// Initializes database, cipher, Vault client, `MasterPin` verification/bootstrap, and shared
+/// [`AppState`].
+///
+/// # Errors
+///
+/// Fails loudly if encryption configuration, database migration, `MasterPin` invariants, or
+/// Vault client initialization fails.
+pub async fn setup_state(config: Config) -> Result<(AppState, Option<BootstrappedMaster>), String> {
+    let cipher = SecretCipher::from_raw(config.encryption_key_raw.as_deref())?;
+    if !cipher.is_encrypted() {
+        tracing::warn!(
+            "WHITELIST_ENCRYPTION_KEY is not set; stored secrets use v1.plain encoding (NOT recommended outside local dev)"
+        );
+    }
+
+    let db = db::connect_and_migrate(&config.database_url)
+        .await
+        .map_err(|err| format!("Database connection/migration failed: {err}"))?;
+
+    let (master_pin, bootstrapped) = verify_and_bootstrap_master(&db, &config, &cipher).await?;
+    let vault_client = VaultClient::from_config(&config)?;
+
+    let state = AppState::from_parts(db, config, cipher, master_pin, vault_client);
+    Ok((state, bootstrapped))
+}
+
+/// Builds the complete Axum router for `simply_white_list` (public routes, static `WebUI` assets,
+/// and authenticated `/api/*` endpoints).
+pub fn create_app(state: AppState) -> Router {
+    let api_router = Router::new()
+        .route("/auth/me", get(api::auth::me))
+        .route("/vault-groups", get(api::groups::list_vault_groups))
+        .route(
+            "/keys",
+            get(api::keys::list_keys).post(api::keys::create_key),
+        )
+        .route(
+            "/keys/{id}",
+            patch(api::keys::update_key).delete(api::keys::delete_key),
+        )
+        .route("/keys/{id}/rotate", post(api::keys::rotate_key_token))
+        .route(
+            "/keys/{id}/rotate-secret",
+            post(api::keys::rotate_signing_secret),
+        )
+        .route(
+            "/keys/{id}/groups",
+            get(api::keys::list_key_groups).post(api::keys::grant_key_group),
+        )
+        .route(
+            "/keys/{id}/groups/{permission_id}",
+            delete(api::keys::revoke_key_group),
+        )
+        .route(
+            "/links",
+            get(api::links::list_links).post(api::links::create_link),
+        )
+        .route(
+            "/links/{id}",
+            get(api::links::get_link).delete(api::links::delete_link),
+        )
+        .route("/links/{id}/revoke", post(api::links::revoke_link))
+        .route("/grants", get(api::grants::list_grants))
+        .route("/grants/{id}/revoke", post(api::grants::revoke_grant))
+        .route("/maintenance/cleanup", post(api::grants::trigger_cleanup))
+        .route("/settings", get(api::settings::get_settings))
+        .route("/audit-logs", get(api::audit::list_audit_logs))
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::auth_middleware,
+        ));
+
+    let static_dir = state.config.static_dir.clone();
+    let index_file = ServeFile::new(static_dir.join("index.html"));
+    let static_service = ServeDir::new(&static_dir);
+
+    Router::new()
+        .route("/health", get(api::health::health))
+        .route("/healthz", get(api::health::health))
+        .route("/ready", get(api::health::ready))
+        .route("/readyz", get(api::health::ready))
+        .route("/l/{token}", get(api::public::serve_link_page))
+        .route(
+            "/public/probe",
+            options(api::public::probe_options).get(api::public::probe_ip),
+        )
+        .route(
+            "/public/links/{token}",
+            get(api::public::get_public_link_status),
+        )
+        .route(
+            "/public/links/{token}/submit",
+            post(api::public::submit_public_link),
+        )
+        .nest("/api", api_router)
+        .route_service("/", index_file)
+        .nest_service("/static", static_service)
+        .layer(DefaultBodyLimit::max(state.config.max_body_bytes))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}

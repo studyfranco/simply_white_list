@@ -1,0 +1,76 @@
+# Database Schema (`simply_white_list`)
+
+Migrations live in `src/migration/` and use `SeaORM` (`sea-orm-migration` 2.x) across SQLite, PostgreSQL, and MySQL.
+
+## Tables
+
+### 1. `api_keys`
+Stores `CANONICAL_V1` identities authorized to manage/create links.
+- `id` (`UUID`, PK)
+- `name` (`String`, NOT NULL)
+- `key_hash` (`String`, NOT NULL, UNIQUE) — SHA-256 hex digest of raw `swl_...` API key.
+- `signing_secret` (`Text`, nullable) — `SecretCipher` sealed (`v1.xchacha20poly1305.` or `v1.plain:`).
+- `prefix` (`String`, NOT NULL) — first 8 characters for display.
+- `is_master` (`Boolean`, NOT NULL, default `false`)
+- `master_marker` (`Integer`, generated column: `CASE WHEN is_master THEN 1 ELSE NULL END`, UNIQUE index `idx_api_keys_single_master`) — enforces at most one Master key at the SQL engine level.
+- `parent_key_id` (`UUID`, nullable, FK -> `api_keys.id` `ON DELETE SET NULL`)
+- `bound_ips` (`Text`, nullable) — comma-separated IP/CIDR/hostname allowlist.
+- `created_at`, `updated_at` (`TimestampWithTimeZone`, NOT NULL)
+
+### 2. `vault_group_permissions`
+Explicit `whitelist` groups in `simply_ip_vault` that a Daughter API key is permitted to target.
+- `id` (`UUID`, PK)
+- `api_key_id` (`UUID`, NOT NULL, FK -> `api_keys.id` `ON DELETE CASCADE`)
+- `vault_group_id` (`UUID`, nullable)
+- `vault_group_name` (`String`, NOT NULL)
+- `created_at` (`TimestampWithTimeZone`, NOT NULL)
+- Unique index `idx_vgp_key_group` on `(api_key_id, vault_group_name)`
+
+### 3. `whitelist_links`
+Shareable visitor invitation links.
+- `id` (`UUID`, PK)
+- `owner_key_id` (`UUID`, nullable, FK -> `api_keys.id` `ON DELETE SET NULL`)
+- `owner_key_name` (`String`, NOT NULL)
+- `token_hash` (`String`, NOT NULL, UNIQUE) — SHA-256 hex digest of URL token.
+- `token_prefix` (`String`, NOT NULL)
+- `token_ciphertext` (`Text`, NOT NULL) — sealed public URL token so authorized admins can re-copy `/l/<token>`.
+- `vault_group_id` (`UUID`, nullable)
+- `vault_group_name` (`String`, NOT NULL)
+- `cause_note` (`Text`, NOT NULL)
+- `welcome_message` (`Text`, NOT NULL)
+- `allow_private_ips` (`Boolean`, NOT NULL, default `false`)
+- `whitelist_duration_days` (`Integer`, NOT NULL, default `1`) — `0` = infinite; `N >= 1` = `N` days + remaining window until daily cleanup.
+- `max_uses` (`Integer`, NOT NULL) — `0` = unlimited.
+- `used_count` (`Integer`, NOT NULL, default `0`) — atomically incremented on consumption and rolled back if Vault registration fails.
+- `expires_at` (`TimestampWithTimeZone`, NOT NULL)
+- `is_revoked` (`Boolean`, NOT NULL, default `false`)
+- `created_at`, `updated_at` (`TimestampWithTimeZone`, NOT NULL)
+
+### 4. `link_usages`
+Audit trail of each visitor consumption of a link.
+- `id` (`UUID`, PK)
+- `link_id` (`UUID`, NOT NULL, FK -> `whitelist_links.id` `ON DELETE CASCADE`)
+- `visitor_name` (`String`, NOT NULL)
+- `detected_ipv4` (`String`, nullable) — e.g. `203.0.113.45/32`.
+- `detected_ipv6_cidr` (`String`, nullable) — e.g. `2001:db8:abcd:12::/64`.
+- `applied_cause` (`Text`, NOT NULL) — composed cause written to Vault.
+- `client_ip` (`String`, NOT NULL)
+- `user_agent` (`Text`, nullable)
+- `created_at` (`TimestampWithTimeZone`, NOT NULL)
+
+### 5. `whitelist_grants`
+Ultra-compact pending cleanup queue storing **only** `(id, target_address, vault_group_name, expires_at)` tuples for finite entries awaiting deletion from `simply_ip_vault`. Infinite entries (`whitelist_duration_days == 0`) are not persisted here, overlapping finite renewals extend `expires_at` in place, infinite renewals delete any pending tuple, and entries are deleted immediately once removed from Vault.
+- `id` (`UUID`, PK)
+- `target_address` (`String`, NOT NULL) — `/32` or `/64`.
+- `vault_group_name` (`String`, NOT NULL)
+- `expires_at` (`TimestampWithTimeZone`, NOT NULL) — scheduled UTC cleanup timestamp.
+- Unique index `idx_whitelist_grants_target_group` on `(target_address, vault_group_name)`, and index `idx_whitelist_grants_expires_at` on `expires_at`.
+
+### 6. `audit_logs`
+Immutable operational audit history.
+- `id` (`UUID`, PK)
+- `timestamp` (`TimestampWithTimeZone`, NOT NULL)
+- `api_key_id` (`UUID`, nullable, FK -> `api_keys.id` `ON DELETE SET NULL`)
+- `api_key_name`, `api_key_prefix`, `client_ip`, `action` (`String`, NOT NULL)
+- `target_resource` (`String`, nullable)
+- `details` (`Text`, nullable)
