@@ -13,12 +13,11 @@
     <div id="login-screen" class="login-screen">
         <div class="login-card">
             <div class="logo">
-                <svg class="logo-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
-                </svg>
+                <div class="logo-icon"></div>
                 <h1>Simply White List</h1>
             </div>
-            <p class="subtitle">Authenticate using your CANONICAL_V1 API Key and Signing Secret.</p>
+            <h2>Firewall Access Links</h2>
+            <p class="subtitle">Enter your API key and its signing secret to access the dashboard. Every request is signed client-side (CANONICAL_V1 HMAC-SHA256) — the secret never leaves this page except as part of a signature.</p>
 
             <form id="login-form" class="login-form">
                 <div class="form-group">
@@ -28,107 +27,71 @@
                 <div class="form-group">
                     <label for="signing-secret-input">Signing Secret (HMAC-SHA256)</label>
                     <input id="signing-secret-input" type="password" class="input-field" placeholder="64-hex signing secret" autocomplete="off" required>
+                    <small class="field-hint">Used locally to sign every request (HMAC-SHA256). Never transmitted.</small>
                 </div>
                 <div class="form-group">
-                    <label for="api-base-input">API Base Path Override (Optional)</label>
-                    <input id="api-base-input" type="text" class="input-field" placeholder="e.g. /whitelist (leave blank for root)">
+                    <label for="api-base-input">API Base Path Override</label>
+                    <input id="api-base-input" type="text" class="input-field" placeholder="/whitelist (optional)" autocomplete="off">
+                    <small class="field-hint">
+                        Leave blank unless a reverse proxy forwards a mount prefix untouched to the server
+                        (if the proxy strips <code>/whitelist/api/links</code> to <code>/api/links</code>, leave blank;
+                        if it forwards <code>/whitelist/api/links</code>, set <code>/whitelist</code>). Requests always follow this page's path.
+                    </small>
                 </div>
                 <div id="login-error" class="message error hidden"></div>
-                <button type="submit" id="login-submit-btn" class="btn btn-primary">Authenticate</button>
+                <button type="submit" id="login-submit-btn" class="btn btn-primary">Unlock Dashboard</button>
             </form>
         </div>
     </div>
 
     <div id="app-container" class="container hidden">
-        <header class="top-bar">
-            <div class="header">
+        <div id="top-bar" class="top-bar">
+            <header class="header">
                 <div class="logo">
-                    <svg class="logo-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                        <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
-                    </svg>
+                    <div class="logo-icon"></div>
                     <h1>Simply White List</h1>
                 </div>
-                <div class="header-actions">
-                    <span id="caller-tier-badge" class="badge">Key</span>
-                    <span id="caller-name-label" class="text-muted text-sm"></span>
-                    <button id="logout-btn" type="button" class="btn btn-logout btn-sm">Logout</button>
+                <div id="header-actions" class="header-actions">
+                    <span id="caller-tier-badge" class="badge badge-tier" title="Your key's RBAC tier">Key</span>
+                    <button id="refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+                    <button id="logout-btn" type="button" class="btn btn-logout btn-sm" title="Clears the active session from this browser">Logout</button>
                 </div>
-            </div>
+            </header>
 
-            <nav class="tab-nav">
-                <button type="button" class="tab-btn active" data-tab="links">Whitelist Links</button>
-                <button type="button" id="tab-btn-grants" class="tab-btn hidden" data-tab="grants">Vault Expirations</button>
-                <button type="button" id="tab-btn-keys" class="tab-btn hidden" data-tab="keys">API Keys</button>
-                <button type="button" id="tab-btn-audit" class="tab-btn hidden" data-tab="audit">Audit Logs</button>
-                <button type="button" id="tab-btn-settings" class="tab-btn hidden" data-tab="settings">Settings</button>
+            <nav class="tab-nav" role="tablist">
+                <button type="button" class="tab-btn active" data-tab="links" role="tab" aria-selected="true">Whitelist Links</button>
+                <button type="button" id="tab-btn-grants" class="tab-btn hidden" data-tab="grants" role="tab" aria-selected="false">Vault Expirations</button>
+                <button type="button" id="tab-btn-keys" class="tab-btn hidden" data-tab="keys" role="tab" aria-selected="false">API Keys &amp; Permissions</button>
+                <button type="button" id="tab-btn-audit" class="tab-btn hidden" data-tab="audit" role="tab" aria-selected="false">Audit Logs</button>
+                <button type="button" id="tab-btn-settings" class="tab-btn hidden" data-tab="settings" role="tab" aria-selected="false">System Settings</button>
             </nav>
-        </header>
+        </div>
 
         <!-- Links Tab -->
         <section id="tab-links" class="tab-panel active">
-            <div class="card mb-4">
-                <div class="list-header">
-                    <h2>Create Whitelist Link</h2>
-                    <span id="link-limits-hint" class="text-muted text-sm"></span>
-                </div>
-                <form id="create-link-form" class="form-stack">
-                    <div class="form-row">
-                        <div class="form-group">
-                            <label for="link-group-select">Vault Whitelist Group <span class="required-marker">*</span></label>
-                            <select id="link-group-select" class="select-field" required></select>
-                        </div>
-                        <div class="form-group form-group-grow">
-                            <label for="link-cause-input">Cause / Context Note</label>
-                            <input id="link-cause-input" type="text" class="input-field" maxlength="200" placeholder="e.g. Guest SSH / Contractor VPN">
-                        </div>
-                        <div class="form-group">
-                            <label for="link-ttl-input">Link TTL (Hours)</label>
-                            <input id="link-ttl-input" type="number" class="input-field" min="1" required>
-                        </div>
-                        <div class="form-group">
-                            <label for="link-max-uses-input">Max Uses</label>
-                            <input id="link-max-uses-input" type="number" class="input-field" min="0" required>
-                        </div>
-                        <div class="form-group">
-                            <label for="link-duration-days-input">IP Whitelist Days (0 = ∞)</label>
-                            <input id="link-duration-days-input" type="number" class="input-field" min="0" required>
-                        </div>
-                    </div>
-                    <div class="checkbox-row">
-                        <input id="link-allow-private-checkbox" type="checkbox">
-                        <label for="link-allow-private-checkbox">Allow local/private LAN IPs (RFC1918 / CGNAT / ULA; loopback and link-local are always ignored)</label>
-                    </div>
-                    <div class="form-group">
-                        <label for="link-welcome-input">Welcome Message (revealed only after visitor IP registration) <span class="required-marker">*</span></label>
-                        <textarea id="link-welcome-input" class="textarea-field" maxlength="2000" placeholder="Welcome! Your IP has been whitelisted. Connect to vpn.example.com:51820..." required></textarea>
-                    </div>
-                    <div class="form-actions">
-                        <button type="submit" id="create-link-btn" class="btn btn-primary">Generate Link</button>
-                    </div>
-                </form>
-
-                <div id="created-link-reveal" class="key-reveal hidden mt-4">
-                    <div class="key-reveal-label">Shareable Whitelist URL</div>
-                    <div class="copy-row mt-2">
-                        <input id="created-link-url-input" type="text" class="input-field" readonly>
-                        <button type="button" id="copy-created-link-btn" class="btn btn-secondary btn-sm">Copy URL</button>
-                    </div>
-                </div>
-            </div>
-
             <div class="card">
-                <div class="table-toolbar">
+                <div class="list-header">
                     <h2>Whitelist Links</h2>
-                    <div class="filters">
-                        <select id="links-status-filter" class="select-field">
+                    <div class="filters filters-compact">
+                        <select id="links-status-filter" class="select-field" aria-label="Filter whitelist links by status">
                             <option value="">All Statuses</option>
                             <option value="active">Active</option>
                             <option value="exhausted">Exhausted</option>
                             <option value="expired">Expired</option>
                             <option value="revoked">Revoked</option>
                         </select>
-                        <button type="button" id="refresh-links-btn" class="btn btn-secondary btn-sm">Refresh</button>
+                        <button type="button" id="btn-open-create-link" class="btn btn-primary">+ Create Whitelist Link</button>
                     </div>
+                </div>
+                <div id="created-link-reveal" class="key-reveal hidden mb-4">
+                    <div class="key-reveal-header">
+                        <span class="key-reveal-label">Shareable Whitelist URL</span>
+                        <div class="header-actions">
+                            <button type="button" id="copy-created-link-btn" class="btn btn-secondary btn-sm copy-compact-btn">Copy URL</button>
+                            <button type="button" id="dismiss-created-link-btn" class="btn btn-secondary btn-sm">Dismiss</button>
+                        </div>
+                    </div>
+                    <input id="created-link-url-input" type="text" class="input-field font-mono mt-2" readonly>
                 </div>
                 <div class="table-container">
                     <table class="data-table">
@@ -153,19 +116,20 @@
         <!-- Vault Expirations Tab (Master Only) -->
         <section id="tab-grants" class="tab-panel">
             <div class="card">
-                <div class="table-toolbar">
-                    <h2>Scheduled Vault Whitelist Deletions</h2>
-                    <div class="filters">
-                        <select id="grants-status-filter" class="select-field">
+                <div class="list-header">
+                    <div>
+                        <h2>Scheduled Vault Whitelist Deletions</h2>
+                        <p class="subtitle">Only finite (IP/CIDR, Vault group) pairs awaiting scheduled removal are stored here. Infinite entries never occupy queue space, and completed deletions are pruned automatically.</p>
+                    </div>
+                    <div class="filters filters-compact">
+                        <select id="grants-status-filter" class="select-field" aria-label="Filter scheduled deletions">
                             <option value="">All Pending Deletions</option>
                             <option value="upcoming">Upcoming</option>
                             <option value="due">Due for Cleanup (&le; now)</option>
                         </select>
-                        <button type="button" id="refresh-grants-btn" class="btn btn-secondary btn-sm">Refresh</button>
-                        <button type="button" id="run-cleanup-btn" class="btn btn-primary btn-sm hidden">Run Cleanup Sweep Now</button>
+                        <button type="button" id="run-cleanup-btn" class="btn btn-primary hidden">Run Cleanup Sweep Now</button>
                     </div>
                 </div>
-                <p class="text-muted text-sm mb-4">Only finite (IP/CIDR, Vault group) pairs awaiting scheduled removal are stored here. Infinite entries never occupy queue space, and completed deletions are pruned automatically.</p>
                 <div class="table-container">
                     <table class="data-table">
                         <thead>
@@ -183,57 +147,30 @@
             </div>
         </section>
 
-        <!-- API Keys Tab (Master Only) -->
+        <!-- API Keys & Permissions Tab (Master Only) -->
         <section id="tab-keys" class="tab-panel">
-            <div class="card mb-4">
+            <div class="card admin-section" id="keys-card">
                 <div class="list-header">
-                    <h2>Create Daughter API Key</h2>
-                    <span class="text-muted text-sm">Daughter keys use CANONICAL_V1 and can only create links for assigned Vault whitelist groups.</span>
+                    <div>
+                        <h2>API Keys &amp; Permissions</h2>
+                        <p class="subtitle">Create and manage Daughter keys and their Vault whitelist group scopes. Master status is fixed at bootstrap and cannot be granted here.</p>
+                    </div>
+                    <button type="button" id="btn-open-create-key" class="btn btn-primary">+ New Key</button>
                 </div>
-                <form id="create-key-form" class="form-stack">
-                    <div class="form-row">
-                        <div class="form-group form-group-grow">
-                            <label for="key-name-input">Key Name <span class="required-marker">*</span></label>
-                            <input id="key-name-input" type="text" class="input-field" maxlength="120" placeholder="e.g. Support Team Portal" required>
-                        </div>
-                        <div class="form-group form-group-grow">
-                            <label for="key-bound-ips-input">Bound IPs / CIDRs (Optional)</label>
-                            <input id="key-bound-ips-input" type="text" class="input-field" placeholder="e.g. 10.0.0.0/8, portal.example.com">
-                        </div>
-                    </div>
-                    <div class="form-group">
-                        <label>Initial Allowed Vault Whitelist Groups</label>
-                        <div id="create-key-groups-list" class="group-checkbox-grid"></div>
-                    </div>
-                    <div class="form-actions">
-                        <button type="submit" id="create-key-btn" class="btn btn-primary">Create API Key</button>
-                    </div>
-                </form>
 
-                <div id="created-key-reveal" class="key-reveal hidden mt-4">
-                    <div class="key-reveal-label">New Key Credentials (Copy Now — Signing Secret Will Not Be Shown Again)</div>
-                    <div class="copy-row mt-2">
-                        <input id="created-key-token-input" type="text" class="input-field" readonly>
-                        <button type="button" id="copy-created-key-btn" class="btn btn-secondary btn-sm">Copy Key</button>
-                    </div>
-                    <div class="copy-row mt-2">
-                        <input id="created-key-secret-input" type="text" class="input-field" readonly>
-                        <button type="button" id="copy-created-secret-btn" class="btn btn-secondary btn-sm">Copy Secret</button>
-                    </div>
+                <div class="batch-actions batch-actions-keys hidden">
+                    <button type="button" id="delete-selected-keys" class="btn-batch-delete" disabled>Delete Selected</button>
                 </div>
-            </div>
 
-            <div class="card">
-                <div class="table-toolbar">
-                    <h2>Registered API Keys</h2>
-                    <button type="button" id="refresh-keys-btn" class="btn btn-secondary btn-sm">Refresh</button>
-                </div>
-                <div class="table-container">
+                <div class="table-container mt-4">
                     <table class="data-table">
                         <thead>
                             <tr>
-                                <th>Name / Prefix</th>
+                                <th class="col-checkbox"><input type="checkbox" id="select-all-keys" title="Select all"></th>
+                                <th>Name</th>
+                                <th>Prefix</th>
                                 <th>Tier</th>
+                                <th>Global Rights</th>
                                 <th>Allowed Vault Groups</th>
                                 <th>Bound IPs</th>
                                 <th>Owned Links</th>
@@ -248,39 +185,56 @@
 
         <!-- Audit Logs Tab (Master Only) -->
         <section id="tab-audit" class="tab-panel">
-            <div class="card">
-                <div class="table-toolbar">
-                    <h2>Audit Logs</h2>
-                    <div class="filters">
-                        <select id="audit-action-filter" class="select-field">
-                            <option value="">All Actions</option>
-                            <option value="LINK_CREATE">LINK_CREATE</option>
-                            <option value="LINK_USED">LINK_USED</option>
-                            <option value="LINK_REVOKE">LINK_REVOKE</option>
-                            <option value="LINK_DELETE">LINK_DELETE</option>
-                            <option value="GRANT_EXPIRED_REVOKE">GRANT_EXPIRED_REVOKE</option>
-                            <option value="GRANT_MANUAL_REVOKE">GRANT_MANUAL_REVOKE</option>
-                            <option value="GRANT_SUPERSEDED">GRANT_SUPERSEDED</option>
-                            <option value="KEY_CREATE">KEY_CREATE</option>
-                            <option value="KEY_UPDATE">KEY_UPDATE</option>
-                            <option value="KEY_ROTATE">KEY_ROTATE</option>
-                            <option value="KEY_SECRET_ROTATE">KEY_SECRET_ROTATE</option>
-                            <option value="KEY_DELETE">KEY_DELETE</option>
-                            <option value="GROUP_PERMISSION_GRANT">GROUP_PERMISSION_GRANT</option>
-                            <option value="GROUP_PERMISSION_REVOKE">GROUP_PERMISSION_REVOKE</option>
-                        </select>
-                        <button type="button" id="refresh-audit-btn" class="btn btn-secondary btn-sm">Refresh</button>
+            <div class="card audit-section" id="audit-card">
+                <div class="list-header">
+                    <div>
+                        <h2>Audit Logs</h2>
+                        <p class="subtitle">Security audit trail of keys, group permissions, whitelist links, visitor submissions, and scheduled Vault cleanup. Visible to Master keys only.</p>
                     </div>
                 </div>
+                <div class="filters mb-4">
+                    <input type="text" id="audit-search-filter" class="input-field" placeholder="Search details, target, API key, IP...">
+                    <input type="text" id="audit-action-filter" class="input-field font-mono" list="audit-action-options" placeholder="Filter by action...">
+                    <datalist id="audit-action-options">
+                        <option value="KEY_CREATE"></option>
+                        <option value="KEY_UPDATE"></option>
+                        <option value="KEY_ROTATE"></option>
+                        <option value="KEY_SECRET_ROTATE"></option>
+                        <option value="KEY_DELETE"></option>
+                        <option value="GROUP_PERMISSION_GRANT"></option>
+                        <option value="GROUP_PERMISSION_REVOKE"></option>
+                        <option value="LINK_CREATE"></option>
+                        <option value="LINK_USED"></option>
+                        <option value="LINK_REVOKE"></option>
+                        <option value="LINK_DELETE"></option>
+                        <option value="LINK_OWNER_REASSIGN"></option>
+                        <option value="GRANT_MANUAL_REVOKE"></option>
+                        <option value="GRANT_EXPIRED_CLEANUP"></option>
+                    </datalist>
+                    <input type="text" id="audit-ip-filter" class="input-field font-mono" placeholder="Filter by client IP...">
+                    <input type="text" id="audit-key-filter" class="input-field" placeholder="Filter by API key (name, prefix, UUID)...">
+                    <input type="datetime-local" id="audit-since-filter" class="input-field" title="Since (inclusive)">
+                    <input type="datetime-local" id="audit-until-filter" class="input-field" title="Until (inclusive)">
+                    <button type="button" id="audit-search-btn" class="btn btn-icon" title="Search (or press Enter)">&#128269;</button>
+                    <button type="button" id="audit-clear-btn" class="btn btn-secondary btn-sm">Clear</button>
+                </div>
                 <div class="table-container">
-                    <table class="data-table">
+                    <table class="data-table data-table-fixed">
+                        <colgroup>
+                            <col style="width: 11.5rem">
+                            <col style="width: 12rem">
+                            <col style="width: 8.5rem">
+                            <col style="width: 13.5rem">
+                            <col style="width: 20%">
+                            <col style="width: auto">
+                        </colgroup>
                         <thead>
                             <tr>
                                 <th>Timestamp</th>
-                                <th>Actor</th>
+                                <th>API Key</th>
                                 <th>Client IP</th>
                                 <th>Action</th>
-                                <th>Resource</th>
+                                <th>Target</th>
                                 <th>Details</th>
                             </tr>
                         </thead>
@@ -288,35 +242,84 @@
                     </table>
                 </div>
                 <div class="pagination mt-4">
-                    <button type="button" id="audit-prev-btn" class="btn btn-secondary btn-sm">Previous</button>
+                    <button type="button" id="audit-prev-btn" class="btn btn-icon" disabled>&laquo; Prev</button>
                     <span id="audit-page-info" class="text-muted text-sm"></span>
-                    <button type="button" id="audit-next-btn" class="btn btn-secondary btn-sm">Next</button>
+                    <button type="button" id="audit-next-btn" class="btn btn-icon" disabled>Next &raquo;</button>
                 </div>
+                <div id="audit-error" class="message error hidden"></div>
             </div>
         </section>
 
-        <!-- Settings Tab (Master Only) -->
+        <!-- System Settings Tab (Master Only) -->
         <section id="tab-settings" class="tab-panel">
-            <div class="card">
+            <div class="card admin-section">
                 <div class="list-header">
-                    <h2>Service Configuration</h2>
-                    <button type="button" id="refresh-settings-btn" class="btn btn-secondary btn-sm">Refresh</button>
+                    <div>
+                        <h2>System Configuration</h2>
+                        <p class="subtitle">Effective runtime settings and system-wide whitelist policies. Master keys only.</p>
+                    </div>
                 </div>
                 <div id="settings-kv-grid" class="kv-grid"></div>
             </div>
         </section>
     </div>
 
-    <!-- Link Details & Usages Modal -->
-    <div id="link-details-modal" class="modal-overlay hidden">
-        <div class="modal-card modal-card-form">
+    <!-- Create Whitelist Link Modal -->
+    <div id="create-link-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="create-link-modal-title">
+        <div class="modal-card modal-card-form card">
             <div class="modal-header">
-                <h2>Link Details &amp; Visitor History</h2>
-                <button type="button" id="close-link-details-btn" class="btn-modal-close">&times;</button>
+                <h3 id="create-link-modal-title">Create Whitelist Link</h3>
+                <button type="button" id="close-create-link-btn" class="btn-modal-close" aria-label="Close">&times;</button>
+            </div>
+            <p id="link-limits-hint" class="subtitle"></p>
+            <form id="create-link-form" class="form-stack">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label for="link-group-select">Vault Whitelist Group <span class="required-marker">*</span></label>
+                        <select id="link-group-select" class="select-field" required></select>
+                    </div>
+                    <div class="form-group form-group-grow">
+                        <label for="link-cause-input">Cause / Context Note</label>
+                        <input id="link-cause-input" type="text" class="input-field" maxlength="200" placeholder="e.g. Guest SSH / Contractor VPN">
+                    </div>
+                    <div class="form-group">
+                        <label for="link-ttl-input">Link TTL (Hours)</label>
+                        <input id="link-ttl-input" type="number" class="input-field" min="1" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="link-max-uses-input">Max Uses</label>
+                        <input id="link-max-uses-input" type="number" class="input-field" min="0" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="link-duration-days-input">IP Whitelist Days (0 = ∞)</label>
+                        <input id="link-duration-days-input" type="number" class="input-field" min="0" required>
+                    </div>
+                </div>
+                <div class="checkbox-row">
+                    <input id="link-allow-private-checkbox" type="checkbox">
+                    <label for="link-allow-private-checkbox">Allow local/private LAN IPs (RFC1918 / CGNAT / ULA; loopback and link-local are always ignored)</label>
+                </div>
+                <div class="form-group">
+                    <label for="link-welcome-input">Welcome Message (revealed only after visitor IP registration) <span class="required-marker">*</span></label>
+                    <textarea id="link-welcome-input" class="textarea-field" maxlength="2000" placeholder="Welcome! Your IP has been whitelisted. Connect to vpn.example.com:51820..." required></textarea>
+                </div>
+                <div class="modal-actions">
+                    <button type="button" id="cancel-create-link-btn" class="btn btn-cancel">Cancel</button>
+                    <button type="submit" id="create-link-btn" class="btn btn-primary">Generate Link</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div id="link-details-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="link-details-title">
+        <div class="modal-card modal-card-form card">
+            <div class="modal-header">
+                <h2 id="link-details-title">Link Details &amp; Visitor History</h2>
+                <button type="button" id="close-link-details-btn" class="btn-modal-close" aria-label="Close">&times;</button>
             </div>
             <div id="link-details-summary" class="kv-grid mb-4"></div>
             <div class="copy-row mb-4">
-                <input id="modal-link-url-input" type="text" class="input-field" readonly>
+                <input id="modal-link-url-input" type="text" class="input-field font-mono" readonly>
                 <button type="button" id="copy-modal-link-btn" class="btn btn-secondary btn-sm">Copy URL</button>
             </div>
             <h3>Recorded Submissions</h3>
@@ -335,65 +338,64 @@
                     <tbody id="link-usages-body"></tbody>
                 </table>
             </div>
+            <div class="modal-actions mt-4">
+                <button type="button" id="close-link-details-footer-btn" class="btn btn-cancel">Close</button>
+            </div>
         </div>
     </div>
 
-    <!-- Manage Key Groups Modal -->
-    <div id="key-groups-modal" class="modal-overlay hidden">
-        <div class="modal-card modal-card-form">
+    <!-- Unified Create / Edit API Key Modal (mirrors simply_ip_exporter / simply_ip_sync) -->
+    <div id="create-key-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="create-key-modal-title">
+        <div class="modal-card modal-card-form card">
             <div class="modal-header">
-                <h2 id="key-groups-modal-title">Manage Vault Group Permissions</h2>
-                <button type="button" id="close-key-groups-btn" class="btn-modal-close">&times;</button>
+                <h3 id="create-key-modal-title">Create API Key</h3>
+                <button type="button" id="close-create-key-btn" class="btn-modal-close" aria-label="Close">&times;</button>
             </div>
-            <form id="grant-group-form" class="form-row mb-4">
-                <div class="form-group form-group-grow">
-                    <label for="grant-group-select">Grant Vault Whitelist Group</label>
-                    <select id="grant-group-select" class="select-field"></select>
+            <p class="subtitle" id="create-key-modal-subtitle">Issue a new Daughter API key with network bindings and Vault whitelist group access.</p>
+            <form id="key-form" class="admin-form">
+                <div class="form-grid mt-2">
+                    <div class="form-group">
+                        <label for="kf-name">Key Name <span class="required-marker">*</span></label>
+                        <input id="kf-name" name="name" type="text" class="input-field" maxlength="120" placeholder="e.g. Support Team Portal" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="kf-bound-ips">Bound IPs / CIDRs / Hostnames (Optional)</label>
+                        <input id="kf-bound-ips" name="bound_ips" type="text" class="input-field font-mono" placeholder="e.g. 10.0.0.0/8, portal.example.com">
+                    </div>
                 </div>
-                <button type="submit" id="grant-group-btn" class="btn btn-primary btn-sm">Grant Access</button>
-            </form>
-            <div id="key-groups-current-list"></div>
-        </div>
-    </div>
-
-    <!-- Edit Key Modal -->
-    <div id="edit-key-modal" class="modal-overlay hidden">
-        <div class="modal-card modal-card-form">
-            <div class="modal-header">
-                <h2>Edit API Key</h2>
-                <button type="button" id="close-edit-key-btn" class="btn-modal-close">&times;</button>
-            </div>
-            <form id="edit-key-form" class="form-grid">
-                <div class="form-group">
-                    <label for="edit-key-name-input">Key Name</label>
-                    <input id="edit-key-name-input" type="text" class="input-field" required>
+                <p id="kf-master-note" class="rbac-note hidden mb-4">
+                    <strong>Master Key:</strong> Name and permissions are immutable and bypass group enforcement. Only network <code>bound_ips</code> may be updated.
+                </p>
+                <div class="form-group" id="kf-groups-section">
+                    <label id="kf-groups-label">Allowed Vault Whitelist Groups</label>
+                    <div id="kf-groups-list" class="permissions-grid mt-2 mb-4"></div>
+                    <div id="kf-groups-error" class="message error hidden"></div>
                 </div>
-                <div class="form-group">
-                    <label for="edit-key-bound-ips-input">Bound IPs / CIDRs (blank clears)</label>
-                    <input id="edit-key-bound-ips-input" type="text" class="input-field">
+                <div class="form-actions mt-4">
+                    <button type="submit" id="kf-submit-btn" class="btn btn-primary">Create Key</button>
+                    <button type="button" id="cancel-create-key-btn" class="btn btn-cancel">Cancel</button>
                 </div>
-                <div class="modal-actions">
-                    <button type="button" id="cancel-edit-key-btn" class="btn btn-cancel">Cancel</button>
-                    <button type="submit" class="btn btn-primary">Save Changes</button>
-                </div>
+                <div id="key-form-error" class="message error hidden"></div>
             </form>
         </div>
     </div>
 
-    <!-- Delete Key Reassign Modal -->
-    <div id="delete-key-modal" class="modal-overlay hidden">
-        <div class="modal-card modal-card-form">
+    <!-- Unified Delete Key Reassign Modal (handles 409 conflict when key owns links) -->
+    <div id="delete-key-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="delete-key-modal-title">
+        <div class="modal-card modal-card-form card">
             <div class="modal-header">
-                <h2>Reassign Owned Links &amp; Delete Key</h2>
-                <button type="button" id="close-delete-key-btn" class="btn-modal-close">&times;</button>
+                <h3 id="delete-key-modal-title">Reassign Owned Links &amp; Delete Key</h3>
+                <button type="button" id="close-delete-key-btn" class="btn-modal-close" aria-label="Close">&times;</button>
             </div>
-            <p id="delete-key-warning" class="text-muted mb-4"></p>
-            <form id="delete-key-form" class="form-grid">
+            <p id="delete-key-warning" class="subtitle mb-4"></p>
+            <ul id="delete-key-links-list" class="hidden"></ul>
+            <form id="delete-key-form" class="admin-form">
                 <div class="form-group">
                     <label for="reassign-owner-select">Transfer Ownership To</label>
                     <select id="reassign-owner-select" class="select-field" required></select>
                 </div>
-                <div class="modal-actions">
+                <div id="delete-key-error" class="message error hidden mb-4"></div>
+                <div class="modal-actions mt-4">
                     <button type="button" id="cancel-delete-key-btn" class="btn btn-cancel">Cancel</button>
                     <button type="submit" class="btn btn-danger">Transfer &amp; Delete Key</button>
                 </div>
@@ -401,17 +403,41 @@
         </div>
     </div>
 
-    <!-- Rotated Credential Reveal Modal -->
-    <div id="secret-reveal-modal" class="modal-overlay hidden">
-        <div class="modal-card modal-card-form">
-            <div class="modal-header">
-                <h2 id="secret-reveal-title">Credential Rotated</h2>
-                <button type="button" id="close-secret-reveal-btn" class="btn-modal-close">&times;</button>
+    <!-- Unified Credential Reveal Modal (Creation, Key Rotation, Secret Rotation — matches simply_ip_sync / simply_ip_exporter) -->
+    <div id="secret-reveal-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="secret-reveal-title">
+        <div class="modal-card card">
+            <h3 id="secret-reveal-title">API Key Created</h3>
+            <p class="subtitle">Copy both values now — the signing secret cannot be retrieved or displayed again.</p>
+            <div id="minted-key-box" class="key-reveal">
+                <div id="minted-api-key-row">
+                    <div class="key-reveal-header">
+                        <span class="key-reveal-label">API Key:</span>
+                        <button type="button" id="copy-minted-key-btn" class="btn btn-secondary btn-sm copy-compact-btn">Copy</button>
+                    </div>
+                    <code id="minted-api-key-val" class="key-reveal-value"></code>
+                </div>
+                <div id="minted-signing-secret-row" class="mt-2">
+                    <div class="key-reveal-header">
+                        <span class="key-reveal-label">Signing Secret:</span>
+                        <button type="button" id="copy-minted-secret-btn" class="btn btn-secondary btn-sm copy-compact-btn">Copy</button>
+                    </div>
+                    <code id="minted-signing-secret-val" class="key-reveal-value"></code>
+                </div>
             </div>
-            <p class="text-muted mb-4">Copy this value now. It will not be displayed again.</p>
-            <div class="copy-row">
-                <input id="secret-reveal-value-input" type="text" class="input-field" readonly>
-                <button type="button" id="copy-secret-reveal-btn" class="btn btn-secondary btn-sm">Copy</button>
+            <div class="form-actions mt-4">
+                <button type="button" id="secret-reveal-dismiss-btn" class="btn btn-primary">Done</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Custom Confirmation Modal (replaces native window.confirm()) -->
+    <div id="confirm-modal" class="modal-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-modal-title" aria-describedby="confirm-modal-message">
+        <div class="modal-card card">
+            <h3 id="confirm-modal-title">Are you sure?</h3>
+            <p id="confirm-modal-message" class="subtitle"></p>
+            <div class="modal-actions mt-4">
+                <button type="button" id="confirm-modal-cancel" class="btn btn-cancel">Cancel</button>
+                <button type="button" id="confirm-modal-confirm" class="btn btn-danger">Confirm</button>
             </div>
         </div>
     </div>

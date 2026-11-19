@@ -1,16 +1,80 @@
-//! Client IP canonicalization, IPv4 `/32` and IPv6 `/64` normalization, loopback/link-local
-//! filtering, per-link private-IP gating, and HMAC-signed dual-stack probe proof tokens.
+//! Client IP canonicalization, IPv4 `/32` and IPv6 `/64` normalization, complete bogon
+//! table filtering aligned with `simply_ip_sync`, per-link private-IP gating, and challenge-bound
+//! dual-stack probe proof tokens.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::LazyLock;
 
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
-use ipnet::{Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rand::Rng;
 use serde::Serialize;
 use sha2::Sha256;
+use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
+
+static ALWAYS_UNUSABLE_RANGES: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
+    let mut nets = Vec::with_capacity(20);
+    for (a, b, c, d, prefix, label) in [
+        (0u8, 0u8, 0u8, 0u8, 8u8, "unspecified v4"),
+        (127, 0, 0, 0, 8, "loopback v4"),
+        (169, 254, 0, 0, 16, "link-local v4"),
+        (192, 0, 0, 0, 24, "IETF protocol assignments"),
+        (192, 0, 2, 0, 24, "TEST-NET-1"),
+        (192, 88, 99, 0, 24, "former 6to4 relay anycast"),
+        (198, 18, 0, 0, 15, "benchmarking"),
+        (198, 51, 100, 0, 24, "TEST-NET-2"),
+        (203, 0, 113, 0, 24, "TEST-NET-3"),
+        (224, 0, 0, 0, 4, "multicast v4"),
+        (240, 0, 0, 0, 4, "reserved v4"),
+        (255, 255, 255, 255, 32, "limited broadcast v4"),
+    ] {
+        match Ipv4Net::new(Ipv4Addr::new(a, b, c, d), prefix) {
+            Ok(net) => nets.push(IpNet::V4(net)),
+            Err(err) => tracing::error!(label, error = %err, "Invalid static IPv4 bogon net"),
+        }
+    }
+    for (segments, prefix, label) in [
+        ([0u16, 0, 0, 0, 0, 0, 0, 0], 128u8, "unspecified v6"),
+        ([0, 0, 0, 0, 0, 0, 0, 1], 128, "loopback v6"),
+        ([0, 0, 0, 0, 0, 0xffff, 0, 0], 96, "ipv4-mapped v6"),
+        ([0x0100, 0, 0, 0, 0, 0, 0, 0], 64, "discard-only v6"),
+        ([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32, "documentation v6"),
+        ([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10, "link-local v6"),
+        ([0xff00, 0, 0, 0, 0, 0, 0, 0], 8, "multicast v6"),
+    ] {
+        let addr = Ipv6Addr::from(segments);
+        match Ipv6Net::new(addr, prefix) {
+            Ok(net) => nets.push(IpNet::V6(net)),
+            Err(err) => tracing::error!(label, error = %err, "Invalid static IPv6 bogon net"),
+        }
+    }
+    nets
+});
+
+static PRIVATE_RANGES: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
+    let mut nets = Vec::with_capacity(5);
+    for (a, b, c, d, prefix) in [
+        (10u8, 0u8, 0u8, 0u8, 8u8),
+        (172, 16, 0, 0, 12),
+        (192, 168, 0, 0, 16),
+        (100, 64, 0, 0, 10),
+    ] {
+        if let Ok(net) = Ipv4Net::new(Ipv4Addr::new(a, b, c, d), prefix) {
+            nets.push(IpNet::V4(net));
+        }
+    }
+    if let Ok(net) = Ipv6Net::new(Ipv6Addr::from([0xfc00, 0, 0, 0, 0, 0, 0, 0]), 7) {
+        nets.push(IpNet::V6(net));
+    }
+    nets
+});
+
+fn net_overlaps(a: &IpNet, b: &IpNet) -> bool {
+    a.contains(&b.network()) || b.contains(&a.network())
+}
 
 /// Address family reported by a probe or extracted from a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -37,7 +101,7 @@ impl IpFamily {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IpRejectReason {
     /// Always ignored/rejected regardless of link configuration: loopback, link-local,
-    /// unspecified, multicast, or broadcast.
+    /// unspecified, multicast, broadcast, documentation, or reserved bogon ranges.
     LoopbackOrUnusable(&'static str),
     /// RFC1918 / CGNAT / IPv6 ULA local address observed when `allow_private_ips == false`.
     PrivateNotAllowed(&'static str),
@@ -60,54 +124,59 @@ pub struct NormalizedClientIp {
     pub family: IpFamily,
     /// Canonical observed IP string before prefix masking.
     pub raw_ip: String,
-    /// Canonical CIDR sent to Vault (`203.0.113.45/32` for IPv4; `2001:db8:abcd:12::/64` for IPv6).
+    /// Canonical CIDR sent to Vault (`93.184.216.45/32` for IPv4; `2606:4700:4700:12::/64` for IPv6).
     pub vault_target: String,
     /// Whether the IP belongs to a private/local range (`RFC1918`, `CGNAT`, `ULA`).
     pub is_private: bool,
 }
 
 /// Canonicalizes an [`IpAddr`] for `/public/probe`: ALWAYS rejects loopback, link-local,
-/// unspecified, multicast, and broadcast addresses, while preserving both public and private/local
-/// ranges so the submitted link's `allow_private_ips` flag can decide whether local IPs apply.
+/// unspecified, multicast, broadcast, documentation, and reserved bogon ranges, while preserving
+/// private/local ranges (`RFC1918`, `CGNAT`, `ULA`) so the link's `allow_private_ips` flag governs them.
 ///
 /// # Errors
 ///
-/// Returns an [`IpRejectReason::LoopbackOrUnusable`] description for unusable/loopback/link-local
-/// addresses.
+/// Returns [`IpRejectReason::LoopbackOrUnusable`] if the normalized `/32` or `/64` target overlaps
+/// any reserved bogon range.
 pub fn normalize_for_probe(ip: IpAddr) -> Result<NormalizedClientIp, IpRejectReason> {
     let canonical = ip.to_canonical();
-    match canonical {
+    let (family, raw_ip, target_net) = match canonical {
         IpAddr::V4(v4) => {
-            if let Some(reason) = unusable_v4_reason(v4) {
-                return Err(IpRejectReason::LoopbackOrUnusable(reason));
-            }
-            let cidr =
-                Ipv4Net::new(v4, 32).map_or_else(|_| format!("{v4}/32"), |net| net.to_string());
-            Ok(NormalizedClientIp {
-                family: IpFamily::V4,
-                raw_ip: v4.to_string(),
-                vault_target: cidr,
-                is_private: is_private_v4(v4),
-            })
+            let net = Ipv4Net::new(v4, 32).map_or_else(|_| IpNet::from(IpAddr::V4(v4)), IpNet::V4);
+            (IpFamily::V4, v4.to_string(), net)
         }
         IpAddr::V6(v6) => {
-            if let Some(reason) = unusable_v6_reason(v6) {
-                return Err(IpRejectReason::LoopbackOrUnusable(reason));
-            }
-            let cidr = mask_ipv6_to_64(v6);
-            Ok(NormalizedClientIp {
-                family: IpFamily::V6,
-                raw_ip: v6.to_string(),
-                vault_target: cidr,
-                is_private: is_private_v6(v6),
-            })
+            let masked = Ipv6Addr::from(u128::from(v6) & (!0u128 << 64));
+            let net = Ipv6Net::new(masked, 64)
+                .map_or_else(|_| IpNet::from(IpAddr::V6(masked)), IpNet::V6);
+            (IpFamily::V6, v6.to_string(), net)
         }
+    };
+
+    if ALWAYS_UNUSABLE_RANGES
+        .iter()
+        .any(|reserved| net_overlaps(&target_net, reserved))
+    {
+        return Err(IpRejectReason::LoopbackOrUnusable(
+            "Loopback, link-local, documentation, or reserved bogon addresses cannot be whitelisted",
+        ));
     }
+
+    let is_private = PRIVATE_RANGES
+        .iter()
+        .any(|priv_net| net_overlaps(&target_net, priv_net));
+
+    Ok(NormalizedClientIp {
+        family,
+        raw_ip,
+        vault_target: target_net.to_string(),
+        is_private,
+    })
 }
 
 /// Canonicalizes an [`IpAddr`] against a link's `allow_private_ips` policy.
 ///
-/// Loopback and link-local addresses are ALWAYS rejected (`LoopbackOrUnusable`). RFC1918,
+/// Loopback, link-local, and bogon ranges are ALWAYS rejected (`LoopbackOrUnusable`). RFC1918,
 /// CGNAT, and IPv6 ULA ranges are accepted iff `allow_private_ips` is `true`.
 ///
 /// # Errors
@@ -126,8 +195,7 @@ pub fn normalize_for_whitelist(
     Ok(norm)
 }
 
-/// Masks an IPv6 address down to its canonical `/64` network CIDR string (e.g.
-/// `2001:db8:abcd:12::/64`).
+/// Masks an IPv6 address down to its canonical `/64` network CIDR string.
 #[must_use]
 pub fn mask_ipv6_to_64(addr: Ipv6Addr) -> String {
     let masked = Ipv6Addr::from(u128::from(addr) & (!0u128 << 64));
@@ -137,60 +205,48 @@ pub fn mask_ipv6_to_64(addr: Ipv6Addr) -> String {
     }
 }
 
-const fn unusable_v4_reason(v4: Ipv4Addr) -> Option<&'static str> {
-    if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
-        return Some("Unspecified, multicast, or broadcast IPv4 addresses are ignored");
-    }
-    if v4.is_loopback() || v4.is_link_local() {
-        return Some("Loopback and link-local IPv4 addresses are ignored");
-    }
-    None
+/// Validated data extracted from a verified probe proof token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedProbeToken {
+    /// Canonical target CIDR (`x.x.x.x/32` or `xxxx::/64`).
+    pub target: String,
+    /// Whitelist link UUID bound to this proof token.
+    pub link_id: Uuid,
+    /// Ephemeral single-use challenge ID bound to this proof token.
+    pub challenge_id: String,
 }
 
-const fn is_private_v4(v4: Ipv4Addr) -> bool {
-    let octets = v4.octets();
-    let is_cgnat = octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127;
-    v4.is_private() || is_cgnat
-}
-
-const fn unusable_v6_reason(v6: Ipv6Addr) -> Option<&'static str> {
-    if v6.is_unspecified() || v6.is_multicast() {
-        return Some("Unspecified or multicast IPv6 addresses are ignored");
-    }
-    if v6.is_loopback() || v6.is_unicast_link_local() {
-        return Some("Loopback and link-local IPv6 addresses are ignored");
-    }
-    None
-}
-
-const fn is_private_v6(v6: Ipv6Addr) -> bool {
-    v6.is_unique_local()
-}
-
-/// Signs a short-lived anti-spoofing proof token attesting that the server observed `target` on
-/// protocol `family` within `[now, now + ttl_seconds]`.
+/// Signs a short-lived, challenge-bound anti-spoofing proof token attesting that the server
+/// observed `vault_target` on `family` for `link_id` & `challenge_id`.
 ///
 /// Format: `<hex(utf8 payload)>.<hex(hmac-sha256 tag)>`, where payload is
-/// `v1|<family>|<vault_target>|<expires_unix>|<nonce_hex>`.
+/// `v2|<family>|<vault_target>|<expires_unix>|<link_id>|<challenge_id>|<nonce_hex>`.
 ///
 /// # Errors
 ///
-/// Returns an error string if HMAC initialization fails.
+/// Returns an error string if HMAC initialization fails or `challenge_id` contains `|`.
 pub fn sign_probe_token(
     probe_secret: &[u8; 32],
     family: IpFamily,
     vault_target: &str,
+    link_id: Uuid,
+    challenge_id: &str,
     ttl_seconds: u64,
 ) -> Result<String, &'static str> {
+    if challenge_id.is_empty() || challenge_id.contains('|') {
+        return Err("Invalid probe challenge identifier");
+    }
     let ttl_i64 = i64::try_from(ttl_seconds).unwrap_or(120);
     let expires_at = Utc::now().timestamp() + ttl_i64;
     let mut nonce = [0u8; 8];
     rand::rng().fill_bytes(&mut nonce);
     let payload = format!(
-        "v1|{}|{}|{}|{}",
+        "v2|{}|{}|{}|{}|{}|{}",
         family.as_str(),
         vault_target,
         expires_at,
+        link_id,
+        challenge_id,
         hex::encode(nonce)
     );
 
@@ -205,21 +261,101 @@ pub fn sign_probe_token(
     ))
 }
 
-/// Verifies a signed probe proof token for `expected_family` and validates its contained IP
-/// range against loopback/link-local rules and the target link's `allow_private_ips` flag.
+/// Verifies a signed probe proof token for `expected_family` and `expected_link_id`, checking
+/// cryptographic tag, expiry bounds, bogon table, and `allow_private_ips`.
 ///
 /// # Errors
 ///
-/// Returns [`ProbeTokenError::MalformedOrForged`] when cryptographic signature, expiry, or syntax
-/// fails, or [`ProbeTokenError::RejectedPolicy`] if the validly signed token's IP is rejected by
-/// local/loopback policy.
+/// Returns [`ProbeTokenError::MalformedOrForged`] when signature, link binding, expiry, or syntax
+/// fails, or [`ProbeTokenError::RejectedPolicy`] if the IP fails policy checks.
 pub fn verify_probe_token(
     probe_secret: &[u8; 32],
     token: &str,
     expected_family: IpFamily,
+    expected_link_id: Uuid,
     max_ttl_seconds: u64,
     allow_private_ips: bool,
-) -> Result<String, ProbeTokenError> {
+) -> Result<VerifiedProbeToken, ProbeTokenError> {
+    let payload_bytes = decode_and_verify_probe_mac(probe_secret, token)?;
+    let payload = std::str::from_utf8(&payload_bytes)
+        .map_err(|_| ProbeTokenError::MalformedOrForged("Invalid probe token encoding"))?;
+    let mut parts = payload.split('|');
+    let version = parts
+        .next()
+        .ok_or(ProbeTokenError::MalformedOrForged("Missing token version"))?;
+    let family_str = parts
+        .next()
+        .ok_or(ProbeTokenError::MalformedOrForged("Missing token family"))?;
+    let target = parts
+        .next()
+        .ok_or(ProbeTokenError::MalformedOrForged("Missing token target"))?;
+    let expires_str = parts
+        .next()
+        .ok_or(ProbeTokenError::MalformedOrForged("Missing token expiry"))?;
+    let link_id_str = parts.next().ok_or(ProbeTokenError::MalformedOrForged(
+        "Missing token link binding",
+    ))?;
+    let challenge_id = parts.next().ok_or(ProbeTokenError::MalformedOrForged(
+        "Missing token challenge",
+    ))?;
+    let _nonce = parts
+        .next()
+        .ok_or(ProbeTokenError::MalformedOrForged("Missing token nonce"))?;
+    if parts.next().is_some() || version != "v2" || challenge_id.is_empty() {
+        return Err(ProbeTokenError::MalformedOrForged(
+            "Unsupported probe token payload",
+        ));
+    }
+
+    if family_str != expected_family.as_str() {
+        return Err(ProbeTokenError::MalformedOrForged(
+            "Probe token family mismatch",
+        ));
+    }
+
+    let token_link_id = Uuid::parse_str(link_id_str)
+        .map_err(|_| ProbeTokenError::MalformedOrForged("Invalid token link binding"))?;
+    if token_link_id != expected_link_id {
+        return Err(ProbeTokenError::MalformedOrForged(
+            "Probe token belongs to a different whitelist link",
+        ));
+    }
+
+    let expires_at: i64 = expires_str
+        .parse()
+        .map_err(|_| ProbeTokenError::MalformedOrForged("Invalid probe token expiry"))?;
+    let now = Utc::now().timestamp();
+    if expires_at < now {
+        return Err(ProbeTokenError::MalformedOrForged(
+            "Probe token has expired; please reload the page",
+        ));
+    }
+    let max_future = now + i64::try_from(max_ttl_seconds).unwrap_or(900) + 60;
+    if expires_at > max_future {
+        return Err(ProbeTokenError::MalformedOrForged(
+            "Probe token expiry out of bounds",
+        ));
+    }
+
+    let ip_for_check = parse_probe_target_ip(target, expected_family)?;
+
+    let norm = normalize_for_whitelist(ip_for_check, allow_private_ips).map_err(|reason| {
+        ProbeTokenError::RejectedPolicy {
+            challenge_id: challenge_id.to_owned(),
+            reason,
+        }
+    })?;
+    Ok(VerifiedProbeToken {
+        target: norm.vault_target,
+        link_id: token_link_id,
+        challenge_id: challenge_id.to_owned(),
+    })
+}
+
+fn decode_and_verify_probe_mac(
+    probe_secret: &[u8; 32],
+    token: &str,
+) -> Result<Vec<u8>, ProbeTokenError> {
     let (payload_hex, tag_hex) =
         token
             .split_once('.')
@@ -242,54 +378,14 @@ pub fn verify_probe_token(
     mac.update(&payload_bytes);
     mac.verify_slice(&tag_bytes)
         .map_err(|_| ProbeTokenError::MalformedOrForged("Invalid probe token signature"))?;
+    Ok(payload_bytes)
+}
 
-    let payload = std::str::from_utf8(&payload_bytes)
-        .map_err(|_| ProbeTokenError::MalformedOrForged("Invalid probe token encoding"))?;
-    let mut parts = payload.split('|');
-    let version = parts
-        .next()
-        .ok_or(ProbeTokenError::MalformedOrForged("Missing token version"))?;
-    let family_str = parts
-        .next()
-        .ok_or(ProbeTokenError::MalformedOrForged("Missing token family"))?;
-    let target = parts
-        .next()
-        .ok_or(ProbeTokenError::MalformedOrForged("Missing token target"))?;
-    let expires_str = parts
-        .next()
-        .ok_or(ProbeTokenError::MalformedOrForged("Missing token expiry"))?;
-    let _nonce = parts
-        .next()
-        .ok_or(ProbeTokenError::MalformedOrForged("Missing token nonce"))?;
-    if parts.next().is_some() || version != "v1" {
-        return Err(ProbeTokenError::MalformedOrForged(
-            "Unsupported probe token payload",
-        ));
-    }
-
-    if family_str != expected_family.as_str() {
-        return Err(ProbeTokenError::MalformedOrForged(
-            "Probe token family mismatch",
-        ));
-    }
-
-    let expires_at: i64 = expires_str
-        .parse()
-        .map_err(|_| ProbeTokenError::MalformedOrForged("Invalid probe token expiry"))?;
-    let now = Utc::now().timestamp();
-    if expires_at < now {
-        return Err(ProbeTokenError::MalformedOrForged(
-            "Probe token has expired; please reload the page",
-        ));
-    }
-    let max_future = now + i64::try_from(max_ttl_seconds).unwrap_or(900) + 60;
-    if expires_at > max_future {
-        return Err(ProbeTokenError::MalformedOrForged(
-            "Probe token expiry out of bounds",
-        ));
-    }
-
-    let ip_for_check: IpAddr = match expected_family {
+fn parse_probe_target_ip(
+    target: &str,
+    expected_family: IpFamily,
+) -> Result<IpAddr, ProbeTokenError> {
+    match expected_family {
         IpFamily::V4 => {
             let net: Ipv4Net = target
                 .parse()
@@ -299,7 +395,7 @@ pub fn verify_probe_token(
                     "IPv4 probe target must be /32",
                 ));
             }
-            IpAddr::V4(net.addr())
+            Ok(IpAddr::V4(net.addr()))
         }
         IpFamily::V6 => {
             let net: Ipv6Net = target
@@ -310,22 +406,23 @@ pub fn verify_probe_token(
                     "IPv6 probe target must be /64",
                 ));
             }
-            IpAddr::V6(net.network())
+            Ok(IpAddr::V6(net.network()))
         }
-    };
-
-    let norm = normalize_for_whitelist(ip_for_check, allow_private_ips)
-        .map_err(ProbeTokenError::RejectedPolicy)?;
-    Ok(norm.vault_target)
+    }
 }
 
 /// Failure category returned by [`verify_probe_token`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeTokenError {
-    /// Cryptographic, expiry, or structural failure (must fail submission loudly).
+    /// Cryptographic, expiry, link-binding, or structural failure.
     MalformedOrForged(&'static str),
     /// Cryptographically valid token whose IP falls under an ignored/disallowed policy.
-    RejectedPolicy(IpRejectReason),
+    RejectedPolicy {
+        /// Session challenge bound to this cryptographically authentic probe token.
+        challenge_id: String,
+        /// Policy reason why this stack's IP is ignored.
+        reason: IpRejectReason,
+    },
 }
 
 #[cfg(test)]
@@ -333,44 +430,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ipv4_formats_as_32_and_ipv6_masks_to_64() {
-        let v4: IpAddr = "203.0.113.45".parse().expect("valid v4");
+    fn public_ipv4_and_ipv6_normalize_correctly() {
+        let v4: IpAddr = "93.184.216.34".parse().expect("valid v4");
         let n4 = normalize_for_whitelist(v4, false).expect("public v4");
         assert_eq!(n4.family, IpFamily::V4);
-        assert_eq!(n4.vault_target, "203.0.113.45/32");
+        assert_eq!(n4.vault_target, "93.184.216.34/32");
 
-        let v6: IpAddr = "2001:db8:abcd:0012:dead:beef:cafe:1234"
+        let v6: IpAddr = "2606:4700:4700:0012:dead:beef:cafe:1234"
             .parse()
             .expect("valid v6");
-        let n6 = normalize_for_whitelist(v6, false).expect("public documentation v6");
+        let n6 = normalize_for_whitelist(v6, false).expect("public v6");
         assert_eq!(n6.family, IpFamily::V6);
-        assert_eq!(n6.vault_target, "2001:db8:abcd:12::/64");
+        assert_eq!(n6.vault_target, "2606:4700:4700:12::/64");
     }
 
     #[test]
-    fn loopback_and_link_local_are_always_ignored() {
-        for addr in ["127.0.0.1", "::1", "169.254.10.20", "fe80::1234"] {
+    fn documentation_and_special_bogons_are_always_rejected() {
+        for addr in [
+            "127.0.0.1",
+            "::1",
+            "::2",
+            "169.254.10.20",
+            "fe80::1234",
+            "192.0.2.1",
+            "198.51.100.4",
+            "203.0.113.9",
+            "198.18.1.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "2001:db8:abcd:12::1",
+            "100::1",
+            "ff02::1",
+        ] {
             let ip: IpAddr = addr.parse().expect("valid");
-            assert!(matches!(
-                normalize_for_whitelist(ip, true),
-                Err(IpRejectReason::LoopbackOrUnusable(_))
-            ));
-            assert!(matches!(
-                normalize_for_probe(ip),
-                Err(IpRejectReason::LoopbackOrUnusable(_))
-            ));
+            assert!(
+                matches!(
+                    normalize_for_whitelist(ip, true),
+                    Err(IpRejectReason::LoopbackOrUnusable(_))
+                ),
+                "{addr} must always be rejected even when allow_private_ips=true"
+            );
         }
     }
 
     #[test]
     fn private_local_ips_depend_on_link_flag() {
-        let lan: IpAddr = "192.168.1.42".parse().expect("valid");
-        assert!(matches!(
-            normalize_for_whitelist(lan, false),
-            Err(IpRejectReason::PrivateNotAllowed(_))
-        ));
-        let ok_lan = normalize_for_whitelist(lan, true).expect("allowed when link permits");
-        assert_eq!(ok_lan.vault_target, "192.168.1.42/32");
+        for addr in ["10.1.2.3", "172.16.0.5", "192.168.1.42", "100.64.1.2"] {
+            let lan: IpAddr = addr.parse().expect("valid");
+            assert!(matches!(
+                normalize_for_whitelist(lan, false),
+                Err(IpRejectReason::PrivateNotAllowed(_))
+            ));
+            let ok_lan = normalize_for_whitelist(lan, true).expect("allowed when link permits");
+            assert!(ok_lan.is_private);
+        }
 
         let ula: IpAddr = "fd12:3456:789a:1::99".parse().expect("valid");
         assert!(matches!(
@@ -382,21 +496,38 @@ mod tests {
     }
 
     #[test]
-    fn signed_probe_token_roundtrip_and_tamper_rejection() {
+    fn challenge_bound_probe_token_roundtrip_and_cross_link_rejection() {
         let secret = [0x42u8; 32];
-        let token = sign_probe_token(&secret, IpFamily::V6, "2001:db8:abcd:12::/64", 120)
-            .expect("sign succeeds");
-        let verified =
-            verify_probe_token(&secret, &token, IpFamily::V6, 120, false).expect("verify succeeds");
-        assert_eq!(verified, "2001:db8:abcd:12::/64");
+        let link_a = Uuid::new_v4();
+        let link_b = Uuid::new_v4();
+        let ch = "ch_abc123";
 
-        assert!(verify_probe_token(&secret, &token, IpFamily::V4, 120, false).is_err());
+        let token = sign_probe_token(
+            &secret,
+            IpFamily::V6,
+            "2606:4700:4700:12::/64",
+            link_a,
+            ch,
+            120,
+        )
+        .expect("sign succeeds");
 
+        let verified = verify_probe_token(&secret, &token, IpFamily::V6, link_a, 120, false)
+            .expect("verify succeeds");
+        assert_eq!(verified.target, "2606:4700:4700:12::/64");
+        assert_eq!(verified.link_id, link_a);
+        assert_eq!(verified.challenge_id, ch);
+
+        // Wrong link or wrong family fails
+        assert!(verify_probe_token(&secret, &token, IpFamily::V6, link_b, 120, false).is_err());
+        assert!(verify_probe_token(&secret, &token, IpFamily::V4, link_a, 120, false).is_err());
+
+        // Tampering fails
         let mut forged = token.into_bytes();
         forged[0] = if forged[0] == b'a' { b'b' } else { b'a' };
         let forged = String::from_utf8(forged).expect("ascii");
         assert!(matches!(
-            verify_probe_token(&secret, &forged, IpFamily::V6, 120, false),
+            verify_probe_token(&secret, &forged, IpFamily::V6, link_a, 120, false),
             Err(ProbeTokenError::MalformedOrForged(_))
         ));
     }

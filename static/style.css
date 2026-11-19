@@ -1,11 +1,6 @@
-/* Simply IP Exporter — KDE Plasma-inspired Dark Theme */
-/* Design tokens and component styles harmonized with example/simply_ip_vault and
-   example/simply_hook_executor (byte-identical :root tokens between those two — see
-   AGENT_NOTES.MD). Ported values and class conventions directly, including vault's tab-nav
-   page-separation and div-based modal-overlay mechanism; component set otherwise trimmed to what
-   this crate's simpler two-tier, three-tab dashboard (Endpoints, API Keys, Audit Logs, plus the
-   login screen) actually uses — no IP-group or webhook machinery, which this crate's domain has no
-   equivalent of. */
+/* Simply White List — KDE Plasma-inspired Dark Theme */
+/* Harmonized with simply_ip_sync, simply_ip_vault, simply_ip_exporter,
+   simply_hook_executor, and simply_fw_rules_manager (:root tokens & components). */
 
 :root {
     --bg-main: #232629;
@@ -61,6 +56,7 @@ body {
     font-family: var(--font-sans);
     line-height: 1.6;
     min-height: 100vh;
+    overflow-x: clip;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
 }
@@ -176,11 +172,12 @@ body {
     width: 100vw;
     height: 100vh;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: center;
     background-color: var(--bg-main);
     z-index: 10000;
     padding: 1.5rem;
+    overflow-y: auto;
     transition: opacity var(--transition-slow), visibility var(--transition-slow);
 }
 
@@ -196,6 +193,7 @@ body {
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     padding: 2.5rem 2rem;
+    margin: auto;
     width: 100%;
     max-width: 420px;
     box-shadow: var(--shadow-lg);
@@ -526,9 +524,18 @@ body {
     box-shadow: 0 0 0 2px rgba(231, 76, 60, 0.15);
 }
 
+.select-field,
+input[type="datetime-local"] {
+    color-scheme: dark;
+}
+
 .select-field {
     cursor: pointer;
-    color-scheme: dark;
+}
+
+input[type="datetime-local"]::-webkit-calendar-picker-indicator {
+    filter: invert(0.8);
+    cursor: pointer;
 }
 
 /* Inline explanatory note beneath an input. */
@@ -624,6 +631,22 @@ input[type='checkbox']:checked::after {
     flex-wrap: wrap;
 }
 
+#create-link-form .form-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 1rem;
+    align-items: end;
+}
+
+#create-link-form .form-row > .form-group {
+    margin-bottom: 0;
+    min-width: 0;
+}
+
+#created-link-url-input {
+    text-overflow: ellipsis;
+}
+
 .form-group-grow {
     flex: 1;
     min-width: 180px;
@@ -651,35 +674,6 @@ input[type='checkbox']:checked::after {
     background-color: var(--bg-surface);
     border-radius: var(--radius);
     border: 1px solid var(--border);
-}
-
-.permissions-grid .checkbox-container {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding-left: 0;
-    color: var(--text-muted);
-    font-size: 0.85rem;
-    cursor: pointer;
-}
-
-.permissions-grid .checkbox-container:hover {
-    color: var(--text-muted);
-}
-
-.permissions-grid .checkbox-container input[type="checkbox"] {
-    appearance: auto;
-    -webkit-appearance: auto;
-    position: static;
-    opacity: 1;
-    width: 1rem;
-    height: 1rem;
-    accent-color: var(--accent);
-    cursor: pointer;
-}
-
-.permissions-grid .checkbox-container .checkmark {
-    display: none;
 }
 
 /* Custom checkbox with a label baked into one clickable element — used for permission toggles
@@ -748,7 +742,7 @@ input[type='checkbox']:checked::after {
     display: block;
 }
 
-/* Key Reveal Box — the minted-credential display on the API Keys tab. */
+/* Key Reveal Box — the minted-credential & generated-link display. */
 .key-reveal {
     margin-top: 1rem;
     padding: 0.85rem 1rem;
@@ -757,11 +751,30 @@ input[type='checkbox']:checked::after {
     border-radius: var(--radius);
 }
 
+.key-reveal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 0.4rem;
+}
+
 .key-reveal-label {
     font-size: 0.8rem;
     color: var(--accent);
     font-weight: 600;
     margin-bottom: 0.4rem;
+}
+
+.key-reveal-header .key-reveal-label {
+    margin-bottom: 0;
+}
+
+.copy-compact-btn {
+    padding: 0.2rem 0.6rem;
+    font-size: 0.75rem;
+    line-height: 1.3;
+    flex: 0 0 auto;
 }
 
 .key-reveal-value {
@@ -774,13 +787,18 @@ input[type='checkbox']:checked::after {
     text-overflow: ellipsis;
     padding: 0.5rem 0.7rem;
     background-color: var(--bg-input);
+    border: 1px solid var(--border);
     border-radius: var(--radius);
     user-select: all;
     cursor: text;
 }
 
 .modal-card .key-reveal-value {
-    margin-top: 0.5rem;
+    margin-top: 0.25rem;
+}
+
+#created-link-url-input {
+    text-overflow: ellipsis;
 }
 
 .message {
@@ -795,6 +813,12 @@ input[type='checkbox']:checked::after {
     background-color: rgba(28, 220, 154, 0.1);
     border: 1px solid rgba(28, 220, 154, 0.3);
     color: var(--accent);
+}
+
+.message.warning {
+    background-color: rgba(243, 156, 18, 0.12);
+    border: 1px solid rgba(243, 156, 18, 0.4);
+    color: #fbbf24;
 }
 
 .message.error {
@@ -952,22 +976,36 @@ input[type='checkbox']:checked::after {
     margin-bottom: 0;
 }
 
-/* A clean, padded bar around the audit table's filter input + button — matches
-   example/simply_ip_vault's own filter-bar treatment elsewhere (a bordered `--bg-surface` strip)
-   rather than bare, unstyled controls floating in the list-header. */
+/* Grey-on-black filter strip: #17191b fields crisp inside a #383e45 container with #565b63 border. */
 .filters {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
-    flex: 0 1 auto;
+    gap: 0.55rem;
+    flex: 1 1 auto;
     min-width: 0;
+    justify-content: flex-start;
+    padding: 0.65rem 0.75rem;
+    background-color: #383e45;
+    border: 1px solid #565b63;
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+}
+
+.filters.filters-compact {
+    flex: 0 1 auto;
+    justify-content: flex-end;
+    padding: 0.45rem 0.6rem;
+}
+
+.table-toolbar .filters {
+    flex: 0 1 auto;
     justify-content: flex-end;
 }
 
 .filters .input-field {
     width: auto;
-    flex: 1 1 220px;
+    flex: 1 1 155px;
     min-width: 0;
 }
 
@@ -977,6 +1015,18 @@ input[type='checkbox']:checked::after {
     min-width: 145px;
     padding: 0.42rem 0.65rem;
     font-size: 0.85rem;
+}
+
+.col-checkbox {
+    width: 2.5rem;
+}
+
+.data-table input[type="checkbox"] {
+    accent-color: var(--accent);
+    width: 1rem;
+    height: 1rem;
+    cursor: pointer;
+    vertical-align: middle;
 }
 
 .admin-section {
@@ -1004,13 +1054,11 @@ input[type='checkbox']:checked::after {
     margin-bottom: 0.75rem;
 }
 
-/* The API Keys tab stacks this control beneath the create form and the key-reveal box that
-   appears between them — the extra top margin plus a hairline rule separates the "create" area
-   from the "act on existing rows" area. */
+/* Batch-delete toolbar inside the API Keys card: sits neatly between the card header
+   and the keys table whenever one or more daughter key checkboxes are selected. */
 .batch-actions-keys {
-    margin-top: 1.5rem;
-    padding-top: 1.25rem;
-    border-top: 1px solid var(--border);
+    margin-top: 0.25rem;
+    margin-bottom: 0.75rem;
 }
 
 /* Explanatory text shown in place of a Master-only field the operator may not use — e.g. the
@@ -1048,11 +1096,12 @@ input[type='checkbox']:checked::after {
     padding-top: 0.75rem;
 }
 
-.pagination #audit-page-indicator {
+.pagination #audit-page-indicator,
+.pagination #audit-page-info {
     color: var(--text-muted);
     font-size: 0.85rem;
     font-weight: 500;
-    min-width: 60px;
+    min-width: 80px;
     text-align: center;
 }
 
@@ -1179,12 +1228,6 @@ input[type='checkbox']:checked::after {
     word-break: break-word;
 }
 
-.badge-success {
-    background-color: rgba(34, 197, 94, 0.15);
-    color: #4ade80;
-    border-color: rgba(34, 197, 94, 0.3);
-}
-
 .badge-timeout {
     background-color: rgba(239, 68, 68, 0.15);
     color: #f87171;
@@ -1195,7 +1238,8 @@ input[type='checkbox']:checked::after {
 
 .toast-container {
     position: fixed;
-    bottom: 1.5rem;
+    /* Sits cleanly in the top-right tab strip: below .header controls and above .card headers. */
+    top: 5.25rem;
     right: 1.5rem;
     z-index: 9999;
     display: flex;
@@ -1278,13 +1322,6 @@ input[type='checkbox']:checked::after {
     max-width: clamp(580px, 48vw, 860px);
 }
 
-#create-key-modal .modal-card-form,
-#edit-key-modal .modal-card-form,
-#create-endpoint-modal .modal-card-form,
-#edit-endpoint-modal .modal-card-form {
-    max-width: clamp(620px, 56vw, 960px);
-}
-
 .modal-card h3 {
     font-size: 1.1rem;
     font-weight: 600;
@@ -1325,6 +1362,7 @@ input[type='checkbox']:checked::after {
 .modal-card-form {
     max-width: clamp(600px, 56vw, 960px);
     max-height: calc(100vh - 3rem);
+    background-color: #383e45;
     overflow-y: auto;
 }
 
@@ -1342,6 +1380,7 @@ input[type='checkbox']:checked::after {
 .modal-actions {
     display: flex;
     justify-content: flex-end;
+    align-items: center;
     gap: 0.75rem;
 }
 
@@ -1396,14 +1435,11 @@ input[type='checkbox']:checked::after {
 
 /* ─── Responsive ─────────────────────────────────────────── */
 
-@media (max-width: 900px) {
-    /* An intermediate step before the mobile rewrite below — `clamp()` already shrinks the
-       container's own horizontal padding smoothly down to this point, but the Endpoints table's
-       8 columns (colgroup widths sized for the 1800px cap) still need explicit relief once the
-       viewport itself gets this narrow, or several columns start fighting `table-layout: fixed`
-       for the same shrinking space. Scrolls horizontally within `.table-container` instead. */
-    #tab-endpoints .data-table-fixed {
-        min-width: 900px;
+@media (min-width: 768px) {
+    #create-key-modal .modal-card-form,
+    #create-link-modal .modal-card-form,
+    #link-details-modal .modal-card-form {
+        max-width: clamp(720px, 56vw, 960px);
     }
 }
 
@@ -1420,7 +1456,8 @@ input[type='checkbox']:checked::after {
         align-items: flex-start;
     }
 
-    .header-right {
+    .header-actions {
+        width: 100%;
         flex-wrap: wrap;
         gap: 0.5rem;
     }
@@ -1447,6 +1484,31 @@ input[type='checkbox']:checked::after {
         padding: 1rem;
     }
 
+    #create-link-form .form-row {
+        grid-template-columns: 1fr;
+    }
+
+    .filters,
+    .filters.filters-compact {
+        width: 100%;
+        justify-content: flex-start;
+    }
+
+    .filters .input-field,
+    .filters .select-field {
+        flex: 1 1 100%;
+    }
+
+    .form-actions,
+    .modal-actions {
+        flex-direction: column;
+    }
+
+    .form-actions .btn,
+    .modal-actions .btn {
+        width: 100%;
+    }
+
     .form-group-grow {
         min-width: 0;
         flex: 1 1 100%;
@@ -1461,12 +1523,20 @@ input[type='checkbox']:checked::after {
         flex: 1 1 200px;
     }
 
+    .visitor-shell {
+        padding: 1rem;
+    }
+
+    .visitor-card {
+        padding: 1.25rem;
+    }
+
     .probe-status-grid {
         grid-template-columns: 1fr;
     }
 }
 
-/* ─── Harmonized Audit Log Action Badges ─────────────────── */
+/* ─── Harmonized Audit Log & Status Badges ───────────────── */
 .badge-action-create,
 .badge-success {
     background-color: rgba(34, 197, 94, 0.15);
@@ -1476,24 +1546,29 @@ input[type='checkbox']:checked::after {
 
 .badge-action-delete,
 .badge-danger {
-    background-color: rgba(239, 68, 68, 0.15);
+    background-color: rgba(231, 76, 60, 0.16);
     color: #f87171;
-    border: 1px solid rgba(239, 68, 68, 0.35);
+    border: 1px solid rgba(231, 76, 60, 0.4);
 }
 
 .badge-action-update,
 .badge-warning {
-    background-color: rgba(245, 158, 11, 0.15);
+    background-color: rgba(243, 156, 18, 0.16);
     color: #fbbf24;
-    border: 1px solid rgba(245, 158, 11, 0.35);
+    border: 1px solid rgba(243, 156, 18, 0.4);
 }
 
 .badge-action-execute,
-.badge-info,
-.badge-highlight {
+.badge-info {
     background-color: rgba(59, 130, 246, 0.15);
     color: #60a5fa;
     border: 1px solid rgba(59, 130, 246, 0.35);
+}
+
+.badge-highlight {
+    background-color: rgba(28, 220, 154, 0.15);
+    color: var(--accent);
+    border: 1px solid rgba(28, 220, 154, 0.4);
 }
 
 .badge-action-auth {
@@ -1551,6 +1626,19 @@ input[type='checkbox']:checked::after {
     font-size: 0.85rem;
     overflow-wrap: anywhere;
     word-break: normal;
+}
+
+.probe-chip-value.badge,
+.probe-chip-value.badge-success {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.2rem 0.55rem;
+    border-radius: var(--radius);
+    font-size: 0.82rem;
+    font-weight: 600;
+    text-transform: none;
+    letter-spacing: 0;
+    max-width: 100%;
 }
 
 .welcome-banner {
@@ -1611,28 +1699,4 @@ input[type='checkbox']:checked::after {
     flex-direction: column;
     gap: 1rem;
     margin-bottom: 1.5rem;
-}
-
-.badge-info {
-    background-color: rgba(61, 174, 233, 0.14);
-    color: var(--highlight);
-    border: 1px solid rgba(61, 174, 233, 0.4);
-}
-
-.badge-warning {
-    background-color: rgba(243, 156, 18, 0.16);
-    color: #fbbf24;
-    border: 1px solid rgba(243, 156, 18, 0.4);
-}
-
-.badge-danger {
-    background-color: rgba(231, 76, 60, 0.16);
-    color: #f87171;
-    border: 1px solid rgba(231, 76, 60, 0.4);
-}
-
-.badge-highlight {
-    background-color: rgba(28, 220, 154, 0.15);
-    color: var(--accent);
-    border: 1px solid rgba(28, 220, 154, 0.4);
 }

@@ -7,17 +7,19 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QuerySelect, SqliteTransactionMode, TransactionOptions, TransactionTrait,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::audit::{AuditActor, create_audit_log};
-use crate::api::guards::{require_master, sanitize_single_line};
+use crate::api::guards::{
+    require_master, require_whitelist_group, resolve_whitelist_group, sanitize_single_line,
+};
 use crate::bound_ips::validate_bound_ips;
 use crate::crypto::{generate_api_key, generate_signing_secret, safe_prefix, sha256_hex};
 use crate::entities::{api_key, vault_group_permission, whitelist_link};
@@ -26,8 +28,8 @@ use crate::extract::{StrictJson, StrictPath, StrictQuery};
 use crate::middleware::{AuthenticatedKey, ClientIp};
 use crate::state::AppState;
 
-/// Tri-state field helper for `PATCH` payloads so omitted JSON fields keep their existing value
-/// while explicit `null` or `""` clears the stored field.
+/// Tri-state field helper for `PATCH`/`PUT` payloads so omitted JSON fields keep their existing
+/// value while explicit `null` or `""` clears the stored field.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PatchField<T> {
     /// Field omitted from JSON object: leave database value unchanged.
@@ -66,7 +68,7 @@ pub struct CreateKeyPayload {
     pub allowed_groups: Option<Vec<String>>,
 }
 
-/// Request payload for `PATCH /api/keys/{id}`.
+/// Request payload for `PATCH` / `PUT /api/keys/{id}`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateKeyPayload {
@@ -144,7 +146,14 @@ pub struct CreatedKeyResponse {
     pub signing_secret: String,
 }
 
-/// Lists all API keys with their Vault group permissions and owned link counts (Master-only).
+#[derive(FromQueryResult)]
+struct OwnerLinkCount {
+    owner_key_id: Option<Uuid>,
+    cnt: i64,
+}
+
+/// Lists all API keys with their Vault group permissions and SQL-aggregated owned link counts
+/// (Master-only).
 ///
 /// # Errors
 ///
@@ -179,11 +188,19 @@ pub async fn list_keys(
             });
     }
 
-    let links = whitelist_link::Entity::find().all(&state.db).await?;
-    let mut link_counts: HashMap<Uuid, u64> = HashMap::new();
-    for link in links {
-        if let Some(owner_id) = link.owner_key_id {
-            *link_counts.entry(owner_id).or_default() += 1;
+    let grouped_counts = whitelist_link::Entity::find()
+        .select_only()
+        .column(whitelist_link::Column::OwnerKeyId)
+        .column_as(Expr::col(whitelist_link::Column::Id).count(), "cnt")
+        .filter(whitelist_link::Column::OwnerKeyId.is_not_null())
+        .group_by(whitelist_link::Column::OwnerKeyId)
+        .into_model::<OwnerLinkCount>()
+        .all(&state.db)
+        .await?;
+    let mut link_counts: HashMap<Uuid, u64> = HashMap::with_capacity(grouped_counts.len());
+    for row in grouped_counts {
+        if let Some(owner_id) = row.owner_key_id {
+            link_counts.insert(owner_id, u64::try_from(row.cnt).unwrap_or(0));
         }
     }
 
@@ -231,10 +248,7 @@ pub async fn create_key(
 
     let raw_key = generate_api_key();
     let signing_secret = generate_signing_secret();
-    let sealed_secret = state
-        .cipher
-        .seal(&signing_secret)
-        .map_err(AppError::Internal)?;
+    let sealed_secret = state.cipher.seal(&signing_secret)?;
 
     let now = Utc::now();
     let key_id = Uuid::new_v4();
@@ -332,31 +346,19 @@ async fn resolve_initial_groups(
         if !seen.insert(clean.clone()) {
             continue;
         }
-        let group = vault_groups
-            .iter()
-            .find(|g| g.name == clean)
-            .ok_or_else(|| {
-                AppError::BadRequest(format!(
-                    "Vault group '{clean}' does not exist in simply_ip_vault"
-                ))
-            })?;
-        if !group.group_type.eq_ignore_ascii_case("whitelist") {
-            return Err(AppError::BadRequest(format!(
-                "Vault group '{}' has type '{}'; only 'whitelist' groups may be granted",
-                group.name, group.group_type
-            )));
-        }
-        resolved.push((group.id, group.name.clone()));
+        let group = require_whitelist_group(&vault_groups, &clean)?;
+        resolved.push((group.id, group.name));
     }
     Ok(resolved)
 }
 
-/// Updates a key's name and/or `bound_ips` policy (Master-only).
+/// Updates a key's `bound_ips` policy and (for Daughter keys) display name (`PATCH`/`PUT`,
+/// Master-only).
 ///
 /// # Errors
 ///
-/// Returns `403` for non-Master callers, `404` if the key does not exist, or `400` on invalid
-/// fields.
+/// Returns `403` for non-Master callers or Master rename attempts, `404` if the key does not
+/// exist, or `400` on invalid fields.
 pub async fn update_key(
     State(state): State<AppState>,
     Extension(AuthenticatedKey(caller)): Extension<AuthenticatedKey>,
@@ -377,6 +379,11 @@ pub async fn update_key(
 
     if let Some(raw_name) = payload.name {
         let clean = sanitize_single_line(&raw_name, "name", 120, false)?;
+        if target.is_master && clean != target.name {
+            return Err(AppError::Forbidden(
+                "Master key name cannot be modified".to_owned(),
+            ));
+        }
         if clean != target.name {
             changes.push(format!("name='{}'->'{}'", target.name, clean));
             active.name = Set(clean.clone());
@@ -404,7 +411,13 @@ pub async fn update_key(
     let now = Utc::now();
     active.updated_at = Set(now);
 
-    let txn = state.db.begin().await?;
+    let txn = state
+        .db
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await?;
     let updated = active.update(&txn).await?;
 
     if let Some(ref updated_name) = new_name {
@@ -436,13 +449,12 @@ pub async fn update_key(
     build_key_view(&state, updated).await.map(Json)
 }
 
-/// Rotates an API key's bearer token (`X-API-Key`), returning the new token once (Master-only).
-///
-/// Works for both Daughter keys and the Master key itself (`MasterPin` tracks the immutable key ID).
+/// Rotates a Daughter API key's bearer token (`X-API-Key`), returning the new token once
+/// (Master-only; Master key rotation via API is refused with `403`).
 ///
 /// # Errors
 ///
-/// Returns `403` for non-Master callers or `404` if the key does not exist.
+/// Returns `403` for non-Master callers or when targeting the Master key, or `404` if not found.
 pub async fn rotate_key_token(
     State(state): State<AppState>,
     Extension(AuthenticatedKey(caller)): Extension<AuthenticatedKey>,
@@ -455,6 +467,12 @@ pub async fn rotate_key_token(
         .one(&state.db)
         .await?
         .ok_or_else(|| AppError::NotFound("API key not found".to_owned()))?;
+
+    if target.is_master {
+        return Err(AppError::Forbidden(
+            "Master key credentials cannot be rotated via API".to_owned(),
+        ));
+    }
 
     let new_raw = generate_api_key();
     let new_prefix = safe_prefix(&new_raw);
@@ -483,15 +501,17 @@ pub async fn rotate_key_token(
         "id": target.id,
         "name": target.name,
         "prefix": new_prefix,
-        "api_key": new_raw
+        "api_key": new_raw,
+        "plaintext_key": new_raw
     })))
 }
 
-/// Rotates an API key's HMAC-SHA256 `signing_secret`, returning the new secret once (Master-only).
+/// Rotates a Daughter API key's HMAC-SHA256 `signing_secret`, returning the new secret once
+/// (Master-only; Master key secret rotation via API is refused with `403`).
 ///
 /// # Errors
 ///
-/// Returns `403` for non-Master callers or `404` if the key does not exist.
+/// Returns `403` for non-Master callers or when targeting the Master key, or `404` if not found.
 pub async fn rotate_signing_secret(
     State(state): State<AppState>,
     Extension(AuthenticatedKey(caller)): Extension<AuthenticatedKey>,
@@ -505,8 +525,14 @@ pub async fn rotate_signing_secret(
         .await?
         .ok_or_else(|| AppError::NotFound("API key not found".to_owned()))?;
 
+    if target.is_master {
+        return Err(AppError::Forbidden(
+            "Master key signing secret cannot be rotated via API".to_owned(),
+        ));
+    }
+
     let new_secret = generate_signing_secret();
-    let sealed = state.cipher.seal(&new_secret).map_err(AppError::Internal)?;
+    let sealed = state.cipher.seal(&new_secret)?;
 
     let mut active: api_key::ActiveModel = target.clone().into();
     active.signing_secret = Set(Some(sealed));
@@ -533,13 +559,14 @@ pub async fn rotate_signing_secret(
     })))
 }
 
-/// Deletes a Daughter API key (Master-only). Refuses with `409` if the key still owns links
-/// unless `?reassign_to=<uuid>` transfers ownership atomically in the same transaction.
+/// Deletes a Daughter API key inside an `Immediate` transaction (Master-only). Refuses with `409`
+/// (including `owned_link_count` + `owned_links` summary) if the key still owns links unless
+/// `?reassign_to=<uuid>` transfers ownership atomically in the same transaction.
 ///
 /// # Errors
 ///
-/// Returns `403` for non-Master callers, `400` if attempting to delete the Master key or
-/// reassign to self, `404` if key/recipient is missing, or `409` if links remain unreassigned.
+/// Returns `403` for non-Master callers or Master deletion attempts, `400` if reassigning to self,
+/// `404` if key/recipient is missing, or `409` if links remain unreassigned.
 pub async fn delete_key(
     State(state): State<AppState>,
     Extension(AuthenticatedKey(caller)): Extension<AuthenticatedKey>,
@@ -549,77 +576,63 @@ pub async fn delete_key(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_master(&caller)?;
 
+    if let Some(dest_id) = query.reassign_to
+        && dest_id == target_id
+    {
+        return Err(AppError::BadRequest(
+            "Cannot reassign links to the key being deleted".to_owned(),
+        ));
+    }
+
+    let txn = state
+        .db
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await?;
+
     let target = api_key::Entity::find_by_id(target_id)
-        .one(&state.db)
+        .one(&txn)
         .await?
         .ok_or_else(|| AppError::NotFound("API key not found".to_owned()))?;
 
     if target.is_master {
-        return Err(AppError::BadRequest(
+        return Err(AppError::Forbidden(
             "The Master key cannot be deleted".to_owned(),
         ));
     }
 
-    let owned_count = whitelist_link::Entity::find()
+    let owned_links = whitelist_link::Entity::find()
         .filter(whitelist_link::Column::OwnerKeyId.eq(target_id))
-        .count(&state.db)
+        .order_by_asc(whitelist_link::Column::CreatedAt)
+        .all(&txn)
         .await?;
+    let owned_count = owned_links.len();
 
     let recipient = if let Some(dest_id) = query.reassign_to {
-        if dest_id == target_id {
-            return Err(AppError::BadRequest(
-                "Cannot reassign links to the key being deleted".to_owned(),
-            ));
-        }
         let dest = api_key::Entity::find_by_id(dest_id)
-            .one(&state.db)
+            .one(&txn)
             .await?
             .ok_or_else(|| AppError::NotFound("Reassignment target key not found".to_owned()))?;
         Some(dest)
+    } else if !owned_links.is_empty() {
+        return Err(build_owned_links_conflict(&target.name, &owned_links));
     } else {
-        if owned_count > 0 {
-            return Err(AppError::ConflictWithDetails {
-                message: format!(
-                    "Key '{}' still owns {} whitelist link(s); pass ?reassign_to=<key_id> to transfer ownership",
-                    target.name, owned_count
-                ),
-                details: json!({
-                    "owned_link_count": owned_count
-                }),
-            });
-        }
         None
     };
 
-    let txn = state.db.begin().await?;
     if let Some(dest) = recipient
         && owned_count > 0
     {
-        whitelist_link::Entity::update_many()
-            .col_expr(
-                whitelist_link::Column::OwnerKeyId,
-                Expr::value(Some(dest.id)),
-            )
-            .col_expr(
-                whitelist_link::Column::OwnerKeyName,
-                Expr::value(dest.name.clone()),
-            )
-            .filter(whitelist_link::Column::OwnerKeyId.eq(target_id))
-            .exec(&txn)
-            .await?;
-
-        create_audit_log(
-            &txn,
-            AuditActor::from_key(&caller),
-            client_ip,
-            "LINK_OWNER_REASSIGN",
-            Some(format!("from:{} -> to:{}", target.id, dest.id)),
-            Some(format!("reassigned {owned_count} link(s)")),
-        )
-        .await?;
+        reassign_owned_links(&txn, &caller, client_ip, &target, &dest, owned_count).await?;
     }
 
-    api_key::Entity::delete_by_id(target_id).exec(&txn).await?;
+    let del_res = api_key::Entity::delete_by_id(target_id).exec(&txn).await?;
+    if del_res.rows_affected == 0 {
+        return Err(AppError::NotFound("API key not found".to_owned()));
+    }
+
     create_audit_log(
         &txn,
         AuditActor::from_key(&caller),
@@ -635,6 +648,67 @@ pub async fn delete_key(
         "status": "deleted",
         "id": target_id
     })))
+}
+
+fn build_owned_links_conflict(
+    target_name: &str,
+    owned_links: &[whitelist_link::Model],
+) -> AppError {
+    let link_summaries: Vec<serde_json::Value> = owned_links
+        .iter()
+        .map(|l| {
+            json!({
+                "id": l.id,
+                "token_prefix": l.token_prefix,
+                "vault_group_name": l.vault_group_name,
+                "expires_at": l.expires_at,
+                "is_revoked": l.is_revoked,
+            })
+        })
+        .collect();
+    AppError::ConflictWithDetails {
+        message: format!(
+            "Key '{target_name}' still owns {} whitelist link(s); pass ?reassign_to=<key_id> to transfer ownership",
+            owned_links.len()
+        ),
+        details: json!({
+            "owned_link_count": owned_links.len(),
+            "owned_links": link_summaries
+        }),
+    }
+}
+
+async fn reassign_owned_links<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    caller: &api_key::Model,
+    client_ip: std::net::IpAddr,
+    target: &api_key::Model,
+    dest: &api_key::Model,
+    owned_count: usize,
+) -> Result<(), AppError> {
+    whitelist_link::Entity::update_many()
+        .col_expr(
+            whitelist_link::Column::OwnerKeyId,
+            Expr::value(Some(dest.id)),
+        )
+        .col_expr(
+            whitelist_link::Column::OwnerKeyName,
+            Expr::value(dest.name.clone()),
+        )
+        .filter(whitelist_link::Column::OwnerKeyId.eq(target.id))
+        .exec(conn)
+        .await?;
+
+    create_audit_log(
+        conn,
+        AuditActor::from_key(caller),
+        client_ip,
+        "LINK_OWNER_REASSIGN",
+        Some(format!("from:{} -> to:{}", target.id, dest.id)),
+        Some(format!("reassigned {owned_count} link(s)")),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Lists Vault whitelist group permissions assigned to `target_id` (Master-only).
@@ -704,22 +778,7 @@ pub async fn grant_key_group(
     }
 
     let group_name = sanitize_single_line(&payload.group_name, "group_name", 120, false)?;
-    let vault_groups = state.vault_client.list_all_groups().await?;
-    let vault_group = vault_groups
-        .into_iter()
-        .find(|g| g.name == group_name)
-        .ok_or_else(|| {
-            AppError::BadRequest(format!(
-                "Vault group '{group_name}' does not exist in simply_ip_vault"
-            ))
-        })?;
-
-    if !vault_group.group_type.eq_ignore_ascii_case("whitelist") {
-        return Err(AppError::BadRequest(format!(
-            "Vault group '{}' has type '{}'; only 'whitelist' groups may be granted",
-            vault_group.name, vault_group.group_type
-        )));
-    }
+    let vault_group = resolve_whitelist_group(&state.vault_client, &group_name).await?;
 
     let duplicate = vault_group_permission::Entity::find()
         .filter(vault_group_permission::Column::ApiKeyId.eq(target_id))
@@ -781,6 +840,11 @@ pub async fn revoke_key_group(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_master(&caller)?;
 
+    let target = api_key::Entity::find_by_id(target_id)
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("API key not found".to_owned()))?;
+
     let perm = vault_group_permission::Entity::find_by_id(permission_id)
         .one(&state.db)
         .await?
@@ -798,7 +862,7 @@ pub async fn revoke_key_group(
         AuditActor::from_key(&caller),
         client_ip,
         "GROUP_PERMISSION_REVOKE",
-        Some(format!("api_key:{target_id}")),
+        Some(format!("api_key:{} ({})", target.id, target.name)),
         Some(format!("group={}", perm.vault_group_name)),
     )
     .await?;
@@ -811,6 +875,8 @@ pub async fn revoke_key_group(
 }
 
 async fn build_key_view(state: &AppState, k: api_key::Model) -> Result<ApiKeyView, AppError> {
+    use sea_orm::PaginatorTrait;
+
     let perms = vault_group_permission::Entity::find()
         .filter(vault_group_permission::Column::ApiKeyId.eq(k.id))
         .order_by_asc(vault_group_permission::Column::VaultGroupName)

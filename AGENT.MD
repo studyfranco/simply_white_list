@@ -1,6 +1,6 @@
 # Agent Instructions (`simply_white_list`)
 
-This repository implements `simply_white_list` in Rust (`edition = "2024"`, `rust-version = "1.85"`), designed for the `simply_*` firewall ecosystem (`simply_ip_vault`, `simply_ip_exporter`, `simply_ip_sync`, `simply_hook_executor`).
+This repository implements `simply_white_list` in Rust (`edition = "2024"`), designed for the `simply_*` firewall ecosystem (`simply_ip_vault`, `simply_ip_exporter`, `simply_ip_sync`, `simply_hook_executor`).
 
 ## Non-Negotiable Architecture Rules
 
@@ -8,11 +8,11 @@ This repository implements `simply_white_list` in Rust (`edition = "2024"`, `rus
    - No `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, or `unimplemented!()` outside `#[cfg(test)] mod tests`.
    - `tests/source_hygiene.rs` enforces this automatically across `src/`.
 2. **Clippy Pedantic & Missing Docs**:
-   - `Cargo.toml` sets `unsafe_code = "warn"`, `clippy::all = "warn"`, `clippy::pedantic = "warn"`.
+   - `Cargo.toml` sets `unsafe_code = "forbid"`, `clippy::all = "warn"`, `clippy::pedantic = "warn"`.
    - `src/lib.rs` enables `#![warn(missing_docs)]`.
    - Always pass `cargo clippy --all-targets -- -D warnings`.
 3. **SQL-Agnostic `SeaORM`**:
-   - Never write raw SQL DML/queries inside `src/api/`, `src/cleanup.rs`, etc. Only `src/db.rs` (SQLite `PRAGMA`s) and `src/migration/` (schema DDL) use backend-specific expressions.
+   - Use SeaORM and SeaQuery for database access and schema changes. Zero raw SQL is allowed in `src/`, including `src/db.rs` and `src/migration/`. The source hygiene tests enforce this across production Rust files.
 4. **Master Key Integrity (`MasterPin`)**:
    - Only one `is_master = true` row may ever exist, enforced by the DB-level generated column `master_marker` + unique index AND verified at runtime by `MasterPin` on `/api/*`. Never add any API route to promote/create Master keys.
 5. **Group RBAC Precedence**:
@@ -29,3 +29,7 @@ This repository implements `simply_white_list` in Rust (`edition = "2024"`, `rus
    - Strictly vanilla HTML/CSS/JS (no build step, no frameworks, KDE Plasma dark theme).
    - Never hardcode root `fetch('/...')`; always derive base path dynamically (`requestBase()` / `mountBase`).
    - Run `cargo test --test source_hygiene` to verify JS syntax with `oxc_parser` and HTML ID cross-checks.
+   - Place every Add or Create action in the header above its table or list. Open a form modal at least 720px wide on desktop, with a responsive width on smaller screens.
+   - Use `#383e45` for modal, panel, and filter surfaces and `#17191b` for inputs, selects, and textareas.
+   - Display revealed secrets on one line with ellipsis and a control to copy the full value. Use the red `.badge-scope-master` badge for Master keys.
+   - Keep Audit Logs columns in this order: Timestamp | API Key | Client IP | Action | Target | Details.

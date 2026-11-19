@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{Client, Method, StatusCode, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -32,7 +32,7 @@ pub struct VaultGroup {
 /// `POST /api/white`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultPushOutcome {
-    /// Target address/CIDR pushed (`203.0.113.45/32` or `2001:db8:abcd:12::/64`).
+    /// Target address/CIDR pushed (`93.184.216.45/32` or `2606:4700:4700:12::/64`).
     pub target_address: String,
     /// Vault group UUID targeted.
     pub group_id: Uuid,
@@ -66,7 +66,10 @@ struct AddWhitePayload<'a> {
 #[derive(Serialize)]
 struct DeleteIpPayload<'a> {
     target_address: &'a str,
-    group_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_name: Option<&'a str>,
     hard: bool,
 }
 
@@ -78,12 +81,18 @@ struct VaultErrorEnvelope {
 impl VaultClient {
     /// Builds a `VaultClient` from [`Config`].
     ///
+    /// Configures explicit connect timeout, full request timeout, and disables automatic HTTP
+    /// redirects (`Policy::none()`) so signed `CANONICAL_V1` headers can never be forwarded to an
+    /// untrusted redirect target.
+    ///
     /// # Errors
     ///
     /// Returns an error if the underlying `reqwest::Client` fails to initialize.
     pub fn from_config(config: &Config) -> Result<Self, String> {
         let http = Client::builder()
-            .timeout(Duration::from_secs(config.vault_timeout_secs))
+            .connect_timeout(Duration::from_secs(config.vault_timeout_secs.clamp(1, 5)))
+            .timeout(Duration::from_secs(config.vault_timeout_secs.max(1)))
+            .redirect(Policy::none())
             .build()
             .map_err(|err| format!("Failed to construct HTTP client for Vault: {err}"))?;
 
@@ -118,7 +127,7 @@ impl VaultClient {
     /// # Errors
     ///
     /// Returns `ServiceUnavailable` if Vault credentials are not configured, or `BadGateway` on
-    /// network, authentication, or response-decoding failures.
+    /// network, authentication, redirect, or response-decoding failures.
     pub async fn list_all_groups(&self) -> Result<Vec<VaultGroup>, AppError> {
         let creds = self.require_creds()?;
         let path = "/api/groups";
@@ -191,28 +200,41 @@ impl VaultClient {
         })
     }
 
-    /// Deletes a previously whitelisted IP/CIDR from `group_name` in `simply_ip_vault` via
-    /// `DELETE /api/ips`.
+    /// Deletes a previously whitelisted IP/CIDR from `simply_ip_vault` via `DELETE /api/ips`.
     ///
-    /// Returns `Ok(true)` if removed in Vault, or `Ok(false)` if Vault returned `404 Not Found`
-    /// (idempotent — the address or group was already removed upstream).
+    /// Sends `group_id` exclusively when available (matching Vault's mutual-exclusivity check so
+    /// upstream group renames never orphan expiring grants), falling back to `group_name` only for
+    /// legacy grants created without a stored group UUID.
+    ///
+    /// Returns `Ok(true)` if removed in Vault, or `Ok(false)` if Vault returned `404 Not Found`.
     ///
     /// # Errors
     ///
     /// Returns `ServiceUnavailable` if unconfigured or `BadGateway` if Vault returns a non-404
-    /// error status or fails over HTTP.
+    /// error status (including unexpected `3xx` redirects) or fails over HTTP.
     pub async fn delete_whitelist_ip(
         &self,
         target_address: &str,
+        group_id: Option<Uuid>,
         group_name: &str,
         hard: bool,
     ) -> Result<bool, AppError> {
         let creds = self.require_creds()?;
         let path = "/api/ips";
-        let payload = DeleteIpPayload {
-            target_address,
-            group_name,
-            hard,
+        let payload = if let Some(gid) = group_id {
+            DeleteIpPayload {
+                target_address,
+                group_id: Some(gid),
+                group_name: None,
+                hard,
+            }
+        } else {
+            DeleteIpPayload {
+                target_address,
+                group_id: None,
+                group_name: Some(group_name),
+                hard,
+            }
         };
         let raw_body = serde_json::to_vec(&payload).map_err(|err| {
             AppError::Internal(format!("Failed to serialize Vault delete payload: {err}"))
@@ -262,8 +284,8 @@ impl VaultClient {
             Some(prev) if prev >= now => prev.saturating_add(1),
             _ => now,
         };
-        if guard.len() > 2048 {
-            guard.clear();
+        if guard.len() >= 2048 {
+            guard.retain(|_, &mut prev| prev >= now.saturating_sub(15));
         }
         guard.insert(key, ts);
         ts
@@ -279,21 +301,21 @@ impl VaultClient {
         let timestamp = self
             .allocate_unique_timestamp(&method, path_and_query, raw_body)
             .await;
+        let ts_str = timestamp.to_string();
         let signature = sign_canonical_v1(
             &creds.signing_secret,
             method.as_str(),
             path_and_query,
-            timestamp,
+            &ts_str,
             raw_body,
-        )
-        .map_err(AppError::Internal)?;
+        )?;
 
         let url = format!("{}{}", creds.base_url, path_and_query);
         let mut req = self
             .http
             .request(method, &url)
             .header("X-API-Key", &creds.api_key)
-            .header("X-Timestamp", timestamp.to_string())
+            .header("X-Timestamp", &ts_str)
             .header("X-Signature-256", signature);
 
         if !raw_body.is_empty() {
@@ -306,6 +328,12 @@ impl VaultClient {
             AppError::BadGateway(format!("Failed to reach simply_ip_vault: {err}"))
         })?;
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(AppError::BadGateway(format!(
+                "Vault endpoint returned unexpected redirect HTTP {} (redirects disabled)",
+                status.as_u16()
+            )));
+        }
         let bytes = resp
             .bytes()
             .await
@@ -332,4 +360,90 @@ fn map_vault_http_error(action: &str, status: StatusCode, body: &[u8]) -> AppErr
         vault_msg.trim()
     );
     AppError::BadGateway(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::extract::State as AxState;
+    use axum::http::header::LOCATION;
+    use axum::response::IntoResponse;
+    use axum::routing::{delete, get};
+    use serde_json::Value;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn delete_uses_exclusive_group_id_and_refuses_redirects() {
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_ref = Arc::clone(&seen_bodies);
+
+        let app =
+            Router::new()
+                .route(
+                    "/api/groups",
+                    get(|| async {
+                        (
+                            StatusCode::FOUND,
+                            [(LOCATION, "https://evil.example/steal")],
+                        )
+                    }),
+                )
+                .route(
+                    "/api/ips",
+                    delete(
+                        |AxState(bodies): AxState<Arc<Mutex<Vec<Value>>>>,
+                         body: axum::body::Bytes| async move {
+                            let parsed: Value = serde_json::from_slice(&body).expect("json");
+                            bodies.lock().await.push(parsed);
+                            StatusCode::OK.into_response()
+                        },
+                    ),
+                )
+                .with_state(seen_ref);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VaultClient {
+            http: Client::builder()
+                .redirect(Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("client"),
+            creds: Some(VaultCredentials {
+                base_url: format!("http://{addr}"),
+                api_key: "k".to_owned(),
+                signing_secret: "s".to_owned(),
+            }),
+            last_signed_ts: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let redir_err = client.list_all_groups().await.unwrap_err();
+        assert!(matches!(redir_err, AppError::BadGateway(_)));
+
+        let gid = Uuid::new_v4();
+        assert!(
+            client
+                .delete_whitelist_ip("93.184.216.1/32", Some(gid), "vpn_renamed", false)
+                .await
+                .expect("delete by group_id")
+        );
+        assert!(
+            client
+                .delete_whitelist_ip("93.184.216.2/32", None, "legacy_group", true)
+                .await
+                .expect("delete by group_name fallback")
+        );
+
+        let recorded = seen_bodies.lock().await;
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0]["group_id"], gid.to_string());
+        assert!(recorded[0].get("group_name").is_none());
+        assert_eq!(recorded[1]["group_name"], "legacy_group");
+        assert!(recorded[1].get("group_id").is_none());
+    }
 }

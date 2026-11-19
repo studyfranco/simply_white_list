@@ -1,23 +1,23 @@
-//! Parsing and evaluation of `bound_ips` ACL rules (CIDRs, bare IPs, and hostnames) for API
-//! key source-address restriction.
+//! Parsing and evaluation of `bound_ips` ACL rules (CIDRs, bare IPs, and DNS/Docker
+//! hostnames) for API key source-address restriction.
 
 use std::net::IpAddr;
 use std::str::FromStr;
 
 use ipnet::IpNet;
 
-use crate::dns_cache::DnsCache;
+use crate::dns_cache::{DnsCache, hostname_rejection};
 
 /// Validates and normalizes a comma-separated `bound_ips` specification.
 ///
-/// Bare IP addresses are preserved cleanly alongside CIDRs (`IpNet`) and valid RFC-1123
-/// hostnames. Returns `Ok(None)` when the input is blank/empty so callers can clear restrictions.
+/// Bare IP addresses are canonicalized alongside CIDRs (`IpNet`) and valid DNS/Docker hostnames
+/// (single-label names and underscores allowed via [`hostname_rejection`]). Returns `Ok(None)` when
+/// blank/empty so callers can clear restrictions.
 ///
 /// # Errors
 ///
-/// Returns an error description if any token is empty (e.g. trailing comma without entry? Wait:
-/// empty tokens between commas are skipped or rejected — empty tokens are rejected when input is
-/// non-blank) or fails CIDR/IP/hostname validation.
+/// Returns an error description if any comma-separated item is empty or fails CIDR/IP/hostname
+/// validation.
 pub fn validate_bound_ips(raw: &str) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -34,8 +34,8 @@ pub fn validate_bound_ips(raw: &str) -> Result<Option<String>, String> {
             normalized.push(normalize_net(net).to_string());
         } else if let Ok(ip) = IpAddr::from_str(token) {
             normalized.push(ip.to_canonical().to_string());
-        } else if is_valid_hostname(token) {
-            normalized.push(token.trim_end_matches('.').to_ascii_lowercase());
+        } else if hostname_rejection(token).is_none() {
+            normalized.push(token.to_ascii_lowercase());
         } else {
             return Err(format!("Invalid bound_ips entry: '{token}'"));
         }
@@ -72,7 +72,7 @@ pub async fn matches_bound_ips(
             if ip.to_canonical() == canonical_client {
                 return true;
             }
-        } else if is_valid_hostname(token) {
+        } else if hostname_rejection(token).is_none() {
             hostnames.push(token);
         }
     }
@@ -105,40 +105,28 @@ fn normalize_net(net: IpNet) -> IpNet {
     }
 }
 
-fn is_valid_hostname(token: &str) -> bool {
-    let host = token.trim_end_matches('.');
-    if host.is_empty() || host.len() > 253 || !host.contains('.') {
-        return false;
-    }
-    host.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn cidr_and_bare_ip_matching_handles_ipv4_mapped_v6() {
+    async fn cidr_bare_ip_and_docker_hostname_validation() {
         let cache = DnsCache::new();
-        let allowed = validate_bound_ips("192.0.2.0/24, 2001:db8:1::2").expect("valid");
-        let mapped: IpAddr = "::ffff:192.0.2.55".parse().expect("valid");
+        let allowed =
+            validate_bound_ips("198.51.100.0/24, 2001:db8:1::2, traefik_proxy, localhost")
+                .expect("valid");
+        let mapped: IpAddr = "::ffff:198.51.100.55".parse().expect("valid");
         assert!(matches_bound_ips(allowed.as_deref(), mapped, &cache).await);
 
-        let outside: IpAddr = "198.51.100.1".parse().expect("valid");
+        let outside: IpAddr = "93.184.216.34".parse().expect("valid");
         assert!(!matches_bound_ips(allowed.as_deref(), outside, &cache).await);
     }
 
     #[test]
     fn invalid_entries_are_rejected() {
-        assert!(validate_bound_ips("not_a_host").is_err());
+        assert!(validate_bound_ips("-bad-host").is_err());
+        assert!(validate_bound_ips("10.0.0.256").is_err());
+        assert!(validate_bound_ips("10.0.0.0/99").is_err());
         assert!(validate_bound_ips("10.0.0.1, ").is_err());
         assert!(validate_bound_ips("   ").expect("empty").is_none());
     }

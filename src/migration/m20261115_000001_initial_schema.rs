@@ -3,7 +3,7 @@
 //! and indexes.
 
 use sea_orm_migration::prelude::*;
-use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseBackend};
+use sea_orm_migration::sea_orm::DatabaseBackend;
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;
@@ -116,11 +116,18 @@ async fn create_api_keys(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
         DatabaseBackend::Postgres => "STORED",
         _ => "VIRTUAL",
     };
-    let db = manager.get_connection();
-    db.execute_unprepared(&format!(
-        "ALTER TABLE api_keys ADD COLUMN master_marker INTEGER GENERATED ALWAYS AS (CASE WHEN is_master THEN 1 ELSE NULL END) {storage}"
-    ))
-    .await?;
+    manager
+        .alter_table(
+            Table::alter()
+                .table(ApiKeys::Table)
+                .add_column(
+                    ColumnDef::new(ApiKeys::MasterMarker).integer().extra(format!(
+                        "GENERATED ALWAYS AS (CASE WHEN is_master THEN 1 ELSE NULL END) {storage}"
+                    )),
+                )
+                .to_owned(),
+        )
+        .await?;
 
     manager
         .create_index(

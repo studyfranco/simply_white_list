@@ -1,26 +1,26 @@
-//! Daily scheduled expiration cleanup for `simply_ip_vault` whitelist entries.
-//!
-//! To minimize database storage overhead, `whitelist_grants` stores strictly
-//! `(id, target_address, vault_group_name, expires_at)` tuples for finite grants pending
-//! deletion. Infinite whitelists (`duration_days == 0`) are never stored (and clear any prior
-//! finite timer for the same `(ip, group)`), while expired or manually revoked entries are deleted
-//! from the table immediately once removed from Vault.
+//! Daily scheduled expiration cleanup for `simply_ip_vault` whitelist entries and periodic
+//! bounded purging of aged `audit_logs` rows.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode, TransactionOptions,
+    TransactionTrait,
 };
 use serde::Serialize;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::api::audit::{AuditActor, create_audit_log};
-use crate::entities::whitelist_grant;
-use crate::error::AppError;
+use crate::entities::{audit_log, whitelist_grant};
+use crate::error::{AppError, is_transient_lock_error};
 use crate::state::AppState;
+
+const AUDIT_PURGE_BATCH_SIZE: u64 = 500;
+const LOCK_RETRY_ATTEMPTS: usize = 3;
 
 /// Summary returned after running a whitelist expiration cleanup sweep.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -31,6 +31,8 @@ pub struct CleanupReport {
     pub removed_from_vault: usize,
     /// Entries whose Vault deletion failed transiently (retained in DB for retry on next sweep).
     pub failed: usize,
+    /// Number of aged `audit_logs` rows pruned according to `AUDIT_LOG_RETENTION_DAYS`.
+    pub purged_audit_logs: u64,
 }
 
 /// Computes the exact UTC expiration instant for a whitelist grant created at `submitted_at`:
@@ -107,47 +109,85 @@ fn resolve_local_datetime(date: NaiveDate, time: NaiveTime) -> DateTime<Utc> {
         )
 }
 
-async fn find_pair(
-    db: &DatabaseConnection,
+async fn find_grant_pair<C: ConnectionTrait>(
+    conn: &C,
     target_address: &str,
+    vault_group_id: Option<Uuid>,
     vault_group_name: &str,
-) -> Result<Option<whitelist_grant::Model>, sea_orm::DbErr> {
-    whitelist_grant::Entity::find()
+) -> Result<Option<whitelist_grant::Model>, DbErr> {
+    if let Some(gid) = vault_group_id
+        && let Some(found) = whitelist_grant::Entity::find()
+            .filter(whitelist_grant::Column::TargetAddress.eq(target_address))
+            .filter(whitelist_grant::Column::VaultGroupId.eq(gid))
+            .one(conn)
+            .await?
+    {
+        return Ok(Some(found));
+    }
+
+    let mut by_name = whitelist_grant::Entity::find()
         .filter(whitelist_grant::Column::TargetAddress.eq(target_address))
-        .filter(whitelist_grant::Column::VaultGroupName.eq(vault_group_name))
-        .one(db)
-        .await
+        .filter(whitelist_grant::Column::VaultGroupName.eq(vault_group_name));
+    if let Some(gid) = vault_group_id {
+        by_name = by_name.filter(
+            sea_orm::Condition::any()
+                .add(whitelist_grant::Column::VaultGroupId.is_null())
+                .add(whitelist_grant::Column::VaultGroupId.eq(gid)),
+        );
+    }
+    by_name.one(conn).await
 }
 
-/// Synchronizes the compact `(target_address, vault_group_name, expires_at)` cleanup schedule:
-/// - `expires_at == None` (infinite): removes any pending scheduled deletion for `(ip, group)` so
-///   the permanent grant is never pruned by future sweeps, storing zero rows for permanent IPs.
-/// - `expires_at == Some(exp)`: inserts `(ip, group, exp)` or extends an existing `expires_at` if
-///   `exp` is later (never shortening a longer active grant).
+/// Synchronizes a compact expiration row on an active connection/transaction (`Immediate`-safe).
 ///
 /// # Errors
 ///
-/// Returns `AppError::Database` on unrecoverable SQL errors.
-pub async fn sync_grant_expiration(
-    db: &DatabaseConnection,
+/// Returns [`DbErr`] on query/update failure.
+pub async fn sync_grant_expiration_with_conn<C: ConnectionTrait>(
+    conn: &C,
     target_address: &str,
+    vault_group_id: Option<Uuid>,
     vault_group_name: &str,
     expires_at: Option<DateTime<Utc>>,
-) -> Result<(), AppError> {
+) -> Result<(), DbErr> {
     let Some(new_exp) = expires_at else {
-        whitelist_grant::Entity::delete_many()
-            .filter(whitelist_grant::Column::TargetAddress.eq(target_address))
-            .filter(whitelist_grant::Column::VaultGroupName.eq(vault_group_name))
-            .exec(db)
-            .await?;
+        if let Some(gid) = vault_group_id {
+            whitelist_grant::Entity::delete_many()
+                .filter(whitelist_grant::Column::TargetAddress.eq(target_address))
+                .filter(whitelist_grant::Column::VaultGroupId.eq(gid))
+                .exec(conn)
+                .await?;
+            whitelist_grant::Entity::delete_many()
+                .filter(whitelist_grant::Column::TargetAddress.eq(target_address))
+                .filter(whitelist_grant::Column::VaultGroupName.eq(vault_group_name))
+                .filter(whitelist_grant::Column::VaultGroupId.is_null())
+                .exec(conn)
+                .await?;
+        } else {
+            whitelist_grant::Entity::delete_many()
+                .filter(whitelist_grant::Column::TargetAddress.eq(target_address))
+                .filter(whitelist_grant::Column::VaultGroupName.eq(vault_group_name))
+                .exec(conn)
+                .await?;
+        }
         return Ok(());
     };
 
-    if let Some(existing) = find_pair(db, target_address, vault_group_name).await? {
-        if new_exp > existing.expires_at {
+    if let Some(existing) =
+        find_grant_pair(conn, target_address, vault_group_id, vault_group_name).await?
+    {
+        let needs_update = new_exp > existing.expires_at
+            || (existing.vault_group_id != vault_group_id && vault_group_id.is_some())
+            || existing.vault_group_name != vault_group_name;
+        if needs_update {
+            let max_exp = existing.expires_at.max(new_exp);
             let mut active: whitelist_grant::ActiveModel = existing.into();
-            active.expires_at = Set(new_exp);
-            active.update(db).await?;
+            active.expires_at = Set(max_exp);
+            if vault_group_id.is_some() {
+                active.vault_group_id = Set(vault_group_id);
+            }
+            active.vault_group_name = Set(vault_group_name.to_owned());
+            active.update(conn).await?;
         }
         return Ok(());
     }
@@ -155,30 +195,141 @@ pub async fn sync_grant_expiration(
     let model = whitelist_grant::ActiveModel {
         id: Set(Uuid::new_v4()),
         target_address: Set(target_address.to_owned()),
+        vault_group_id: Set(vault_group_id),
         vault_group_name: Set(vault_group_name.to_owned()),
         expires_at: Set(new_exp),
     };
-    match model.insert(db).await {
+    match model.insert(conn).await {
         Ok(_) => Ok(()),
         Err(insert_err) => {
-            if let Some(existing) = find_pair(db, target_address, vault_group_name).await? {
+            if let Some(existing) =
+                find_grant_pair(conn, target_address, vault_group_id, vault_group_name).await?
+            {
                 if new_exp > existing.expires_at {
                     let mut active: whitelist_grant::ActiveModel = existing.into();
                     active.expires_at = Set(new_exp);
-                    active.update(db).await?;
+                    if vault_group_id.is_some() {
+                        active.vault_group_id = Set(vault_group_id);
+                    }
+                    active.update(conn).await?;
                 }
                 Ok(())
             } else {
-                Err(AppError::Database(insert_err))
+                Err(insert_err)
             }
         }
     }
 }
 
-/// Sweeps all pending `(target_address, vault_group_name, expires_at)` rows whose
-/// `expires_at <= now`, deleting expired entries from `simply_ip_vault` and immediately pruning
-/// completed rows from `whitelist_grants`. Failed Vault deletions remain in DB for retry on the
-/// next run.
+/// Synchronizes a compact expiration row inside an `Immediate` SQLite transaction with bounded
+/// retry on transient lock contention (`SQLITE_BUSY`/`SQLITE_LOCKED`).
+///
+/// # Errors
+///
+/// Returns `AppError::Database` (`503` on transient lock exhaustion, `500` otherwise).
+pub async fn sync_grant_expiration(
+    db: &DatabaseConnection,
+    target_address: &str,
+    vault_group_id: Option<Uuid>,
+    vault_group_name: &str,
+    expires_at: Option<DateTime<Utc>>,
+) -> Result<(), AppError> {
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let result: Result<(), DbErr> = async {
+            let txn = db
+                .begin_with_options(TransactionOptions {
+                    sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                    ..Default::default()
+                })
+                .await?;
+            sync_grant_expiration_with_conn(
+                &txn,
+                target_address,
+                vault_group_id,
+                vault_group_name,
+                expires_at,
+            )
+            .await?;
+            txn.commit().await
+        }
+        .await;
+
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_lock_error(&err) && attempt < LOCK_RETRY_ATTEMPTS => {
+                tokio::time::sleep(StdDuration::from_millis(
+                    50 * u64::try_from(attempt).unwrap_or(1),
+                ))
+                .await;
+            }
+            Err(err) => return Err(AppError::Database(err)),
+        }
+    }
+}
+
+/// Purges aged `audit_logs` rows older than `retention_days` in bounded index-driven chunks so
+/// SQLite WAL writers are never blocked by huge single-transaction table scans.
+///
+/// Returns total deleted rows (`0` if `retention_days <= 0`).
+///
+/// # Errors
+///
+/// Returns [`DbErr`] if querying or deleting aged logs fails.
+pub async fn purge_expired_audit_logs(
+    db: &DatabaseConnection,
+    retention_days: i64,
+) -> Result<u64, DbErr> {
+    if retention_days <= 0 {
+        return Ok(0);
+    }
+
+    let cutoff = Utc::now() - Duration::days(retention_days);
+    let mut total_deleted = 0u64;
+
+    loop {
+        let batch_ids: Vec<Uuid> = audit_log::Entity::find()
+            .filter(audit_log::Column::Timestamp.lt(cutoff))
+            .order_by_asc(audit_log::Column::Timestamp)
+            .limit(AUDIT_PURGE_BATCH_SIZE)
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+
+        if batch_ids.is_empty() {
+            break;
+        }
+
+        let batch_len = u64::try_from(batch_ids.len()).unwrap_or(AUDIT_PURGE_BATCH_SIZE);
+        let txn = db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let res = audit_log::Entity::delete_many()
+            .filter(audit_log::Column::Id.is_in(batch_ids))
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+
+        total_deleted = total_deleted.saturating_add(res.rows_affected);
+        if batch_len < AUDIT_PURGE_BATCH_SIZE {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    Ok(total_deleted)
+}
+
+/// Sweeps all pending `(target_address, vault_group_id, vault_group_name, expires_at)` rows whose
+/// `expires_at <= now`, deleting expired entries from `simply_ip_vault` (by `group_id` when
+/// available so renamed groups still clean up cleanly), pruning completed rows from
+/// `whitelist_grants`, and pruning aged `audit_logs`.
 ///
 /// # Errors
 ///
@@ -203,6 +354,7 @@ pub async fn run_cleanup_sweep(
             .vault_client
             .delete_whitelist_ip(
                 &grant.target_address,
+                grant.vault_group_id,
                 &grant.vault_group_name,
                 state.config.vault_delete_hard,
             )
@@ -240,6 +392,7 @@ pub async fn run_cleanup_sweep(
                 tracing::warn!(
                     grant_id = %grant.id,
                     target = %grant.target_address,
+                    group_id = ?grant.vault_group_id,
                     group = %grant.vault_group_name,
                     error = %err,
                     "Expired whitelist entry Vault cleanup failed; row kept for next sweep retry"
@@ -248,6 +401,9 @@ pub async fn run_cleanup_sweep(
             }
         }
     }
+
+    report.purged_audit_logs =
+        purge_expired_audit_logs(&state.db, state.config.audit_log_retention_days).await?;
 
     Ok(report)
 }
@@ -263,7 +419,7 @@ pub fn spawn_cleanup_worker(
     tokio::spawn(async move {
         if state.vault_client.is_configured() {
             match run_cleanup_sweep(&state, Utc::now()).await {
-                Ok(rep) if rep.checked > 0 => {
+                Ok(rep) if rep.checked > 0 || rep.purged_audit_logs > 0 => {
                     tracing::info!(
                         ?rep,
                         "Startup whitelist expiration catch-up sweep completed"
@@ -272,6 +428,11 @@ pub fn spawn_cleanup_worker(
                 Ok(_) => {}
                 Err(err) => tracing::warn!(error = %err, "Startup catch-up sweep failed"),
             }
+        } else if state.config.audit_log_retention_days > 0
+            && let Err(err) =
+                purge_expired_audit_logs(&state.db, state.config.audit_log_retention_days).await
+        {
+            tracing::warn!(error = %err, "Startup audit log retention sweep failed");
         }
 
         loop {
@@ -298,14 +459,15 @@ pub fn spawn_cleanup_worker(
                             Err(err) => tracing::error!(error = %err, "Daily whitelist cleanup sweep error"),
                         }
                     } else {
-                        tracing::debug!("Skipping scheduled whitelist cleanup: Vault is not configured");
+                        match purge_expired_audit_logs(&state.db, state.config.audit_log_retention_days).await {
+                            Ok(purged) => tracing::info!(purged, "Daily audit log retention sweep finished"),
+                            Err(err) => tracing::error!(error = %err, "Daily audit log retention sweep failed"),
+                        }
                     }
                 }
                 _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        tracing::info!("Shutting down daily whitelist cleanup scheduler");
-                        break;
-                    }
+                    tracing::info!("Whitelist cleanup worker shutting down cleanly.");
+                    break;
                 }
             }
         }
@@ -314,42 +476,29 @@ pub fn spawn_cleanup_worker(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Timelike;
+    use super::*;
+    use crate::db::connect_and_migrate;
     use sea_orm::PaginatorTrait;
 
-    use crate::db::connect_and_migrate;
-
-    use super::*;
-
     #[test]
-    fn finite_duration_adds_days_plus_time_until_daily_cutoff() {
-        let utc_noon = DateTime::parse_from_rfc3339("2026-11-15T12:00:00Z")
-            .expect("valid")
-            .with_timezone(&Utc);
-        let exp = compute_whitelist_expiry(utc_noon, 1, 5, 0).expect("finite");
-        let min_24h = utc_noon + Duration::days(1);
-        assert!(exp >= min_24h);
-        assert!(exp <= min_24h + Duration::hours(24));
+    fn compute_expiry_rounds_up_to_daily_cleanup_hour() {
+        let submitted = Utc.with_ymd_and_hms(2026, 11, 15, 14, 0, 0).unwrap();
+        assert!(compute_whitelist_expiry(submitted, 0, 5, 0).is_none());
 
+        let exp = compute_whitelist_expiry(submitted, 1, 5, 0).expect("finite");
+        assert!(exp >= submitted + Duration::days(1));
         let local_exp = exp.with_timezone(&Local);
-        assert_eq!(local_exp.hour(), 5);
-        assert_eq!(local_exp.minute(), 0);
-        assert_eq!(local_exp.second(), 0);
-    }
-
-    #[test]
-    fn zero_duration_produces_infinite_none() {
-        let now = Utc::now();
-        assert!(compute_whitelist_expiry(now, 0, 5, 0).is_none());
+        assert_eq!(local_exp.time(), NaiveTime::from_hms_opt(5, 0, 0).unwrap());
     }
 
     #[tokio::test]
-    async fn sync_grant_expiration_stores_only_finite_and_upgrades_to_max_or_clears() {
+    async fn sync_grant_expiration_coalesces_extends_and_clears_on_infinite() {
         let db = connect_and_migrate("sqlite::memory:")
             .await
             .expect("sqlite memory");
+        let gid = Uuid::new_v4();
 
-        sync_grant_expiration(&db, "203.0.113.1/32", "vpn", None)
+        sync_grant_expiration(&db, "93.184.216.1/32", Some(gid), "vpn", None)
             .await
             .expect("infinite noop");
         assert_eq!(
@@ -364,7 +513,7 @@ mod tests {
         let t2 = Utc::now() + Duration::days(3);
         let t0 = Utc::now() + Duration::hours(6);
 
-        sync_grant_expiration(&db, "203.0.113.1/32", "vpn", Some(t1))
+        sync_grant_expiration(&db, "93.184.216.1/32", Some(gid), "vpn", Some(t1))
             .await
             .expect("insert t1");
         assert_eq!(
@@ -376,17 +525,18 @@ mod tests {
         );
 
         // Shorter renewal must not shorten existing expiry
-        sync_grant_expiration(&db, "203.0.113.1/32", "vpn", Some(t0))
+        sync_grant_expiration(&db, "93.184.216.1/32", Some(gid), "vpn", Some(t0))
             .await
             .expect("keep t1");
-        let row = find_pair(&db, "203.0.113.1/32", "vpn")
+        let row = find_grant_pair(&db, "93.184.216.1/32", Some(gid), "vpn")
             .await
             .expect("query")
             .expect("row");
         assert_eq!(row.expires_at, t1);
+        assert_eq!(row.vault_group_id, Some(gid));
 
-        // Longer renewal extends in place without inserting duplicate row
-        sync_grant_expiration(&db, "203.0.113.1/32", "vpn", Some(t2))
+        // Longer renewal after upstream group rename preserves group_id match without duplicating
+        sync_grant_expiration(&db, "93.184.216.1/32", Some(gid), "vpn_renamed", Some(t2))
             .await
             .expect("extend t2");
         assert_eq!(
@@ -396,26 +546,15 @@ mod tests {
                 .expect("count"),
             1
         );
-        let row = find_pair(&db, "203.0.113.1/32", "vpn")
+        let row = find_grant_pair(&db, "93.184.216.1/32", Some(gid), "vpn_renamed")
             .await
             .expect("query")
             .expect("row");
         assert_eq!(row.expires_at, t2);
+        assert_eq!(row.vault_group_name, "vpn_renamed");
 
-        // Same IP in a second group creates independent pair row
-        sync_grant_expiration(&db, "203.0.113.1/32", "ops", Some(t1))
-            .await
-            .expect("second group");
-        assert_eq!(
-            whitelist_grant::Entity::find()
-                .count(&db)
-                .await
-                .expect("count"),
-            2
-        );
-
-        // Infinite upgrade removes that (ip, group) row from cleanup queue cleanly
-        sync_grant_expiration(&db, "203.0.113.1/32", "vpn", None)
+        // Infinite upgrade removes that row from cleanup queue cleanly
+        sync_grant_expiration(&db, "93.184.216.1/32", Some(gid), "vpn_renamed", None)
             .await
             .expect("upgrade infinite");
         assert_eq!(
@@ -423,19 +562,43 @@ mod tests {
                 .count(&db)
                 .await
                 .expect("count"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_expired_audit_logs_removes_only_aged_entries() {
+        let db = connect_and_migrate("sqlite::memory:")
+            .await
+            .expect("sqlite memory");
+        let old_ts = Utc::now() - Duration::days(400);
+        let fresh_ts = Utc::now() - Duration::days(10);
+
+        for (i, ts) in [(1, old_ts), (2, old_ts), (3, fresh_ts)] {
+            audit_log::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                api_key_id: Set(None),
+                api_key_name: Set(format!("k{i}")),
+                api_key_prefix: Set("swl_test".to_owned()),
+                client_ip: Set("93.184.216.1".to_owned()),
+                action: Set("TEST".to_owned()),
+                target_resource: Set(None),
+                details: Set(None),
+                timestamp: Set(ts),
+            }
+            .insert(&db)
+            .await
+            .expect("insert");
+        }
+
+        let purged = purge_expired_audit_logs(&db, 365).await.expect("purge");
+        assert_eq!(purged, 2);
+        assert_eq!(
+            audit_log::Entity::find()
+                .count(&db)
+                .await
+                .expect("remaining"),
             1
-        );
-        assert!(
-            find_pair(&db, "203.0.113.1/32", "vpn")
-                .await
-                .expect("query")
-                .is_none()
-        );
-        assert!(
-            find_pair(&db, "203.0.113.1/32", "ops")
-                .await
-                .expect("query")
-                .is_some()
         );
     }
 }

@@ -4,22 +4,34 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Whitelist Invitation — Simply White List</title>
-    <link rel="icon" type="image/svg+xml" href="../static/favicon.svg">
-    <link rel="stylesheet" href="../static/style.css">
+    <link id="favicon-link" rel="icon" type="image/svg+xml" href="../static/favicon.svg">
+    <link id="stylesheet-link" rel="stylesheet" href="../static/style.css">
+    <script>
+        (function () {
+            var p = window.location.pathname || '';
+            var m = p.match(/^(.*)\/l\/[^/]+\/$/);
+            if (m) {
+                var prefix = (m[1] || '').replace(/\/+$/, '');
+                var fav = document.getElementById('favicon-link');
+                var css = document.getElementById('stylesheet-link');
+                if (fav) fav.href = prefix + '/static/favicon.svg';
+                if (css) css.href = prefix + '/static/style.css';
+                window.__swlScriptSrc = prefix + '/static/link.js';
+            }
+        })();
+    </script>
 </head>
 <body>
     <main class="visitor-shell">
         <div class="visitor-card">
             <div class="logo mb-4">
-                <svg class="logo-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
-                </svg>
+                <div class="logo-icon"></div>
                 <h1>Server Access Whitelist</h1>
             </div>
 
-            <div id="link-loading" class="text-muted">Checking invitation link...</div>
+            <div id="link-loading" class="text-muted" role="status" aria-live="polite">Checking invitation link...</div>
 
-            <div id="link-unavailable" class="message error hidden"></div>
+            <div id="link-unavailable" class="message error hidden" role="alert" aria-live="assertive"></div>
 
             <div id="link-form-section" class="hidden">
                 <p class="subtitle">Enter your name below to detect your IPv4 and IPv6 (/64) addresses and authorize temporary server access.</p>
@@ -35,17 +47,19 @@
                     </div>
                 </div>
 
-                <form id="visitor-submit-form" class="form-grid">
+                <div id="probe-lan-warning" class="message warning hidden mb-4" role="status" aria-live="polite"></div>
+
+                <form id="visitor-submit-form" class="form-stack">
                     <div class="form-group">
                         <label for="visitor-name-input">What is your name? <span class="required-marker">*</span></label>
-                        <input id="visitor-name-input" type="text" class="input-field" maxlength="100" placeholder="Your name or device label" required autofocus>
+                        <input id="visitor-name-input" type="text" class="input-field" maxlength="100" autocomplete="name" placeholder="Your name or device label" required autofocus>
                     </div>
-                    <div id="submit-error" class="message error hidden"></div>
+                    <div id="submit-error" class="message error hidden" role="alert" aria-live="assertive"></div>
                     <button type="submit" id="submit-btn" class="btn btn-primary">Whitelist My IP Address(es)</button>
                 </form>
             </div>
 
-            <div id="link-success-section" class="hidden">
+            <div id="link-success-section" class="hidden" role="status" aria-live="polite">
                 <div class="message success">Access registered successfully!</div>
                 <div class="kv-grid mt-4">
                     <div class="kv-item">
@@ -65,12 +79,19 @@
                         <span id="result-validity" class="kv-value"></span>
                     </div>
                 </div>
-                <div id="result-warnings" class="message error hidden mt-2"></div>
+                <div id="result-warnings" class="message warning hidden mt-2" role="status" aria-live="polite"></div>
                 <div id="welcome-message-box" class="welcome-banner mt-4"></div>
             </div>
         </div>
     </main>
 
-    <script src="../static/link.js"></script>
+    <script>
+        (function () {
+            var s = document.createElement('script');
+            s.src = window.__swlScriptSrc || '../static/link.js';
+            s.async = false;
+            document.body.appendChild(s);
+        })();
+    </script>
 </body>
 </html>

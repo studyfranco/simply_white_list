@@ -1,6 +1,6 @@
 //! The `whitelist_grants` table: minimal expiration queue storing only `(target_address,
-//! vault_group_name, expires_at)` tuples that still require scheduled deletion from
-//! `simply_ip_vault`.
+//! vault_group_id, vault_group_name, expires_at)` tuples that still require scheduled deletion
+//! from `simply_ip_vault`.
 //!
 //! Infinite grants (`duration_days == 0`) are never stored here, overlapping finite renewals update
 //! `expires_at` in place, infinite renewals delete any pending tuple, and entries are deleted from
@@ -18,7 +18,9 @@ pub struct Model {
     pub id: Uuid,
     /// Normalized CIDR pushed to Vault (`x.x.x.x/32` or `xxxx::/64`).
     pub target_address: String,
-    /// Target Vault `whitelist` group name.
+    /// Optional Vault group UUID (used on deletion so group renames never orphan grants).
+    pub vault_group_id: Option<Uuid>,
+    /// Target Vault `whitelist` group name (stored for display and fallback lookup).
     pub vault_group_name: String,
     /// Scheduled UTC expiration timestamp (`05:00` local daily cleanup cutoff).
     pub expires_at: DateTimeUtc,

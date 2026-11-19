@@ -1,14 +1,12 @@
-//! Single-master bootstrapper, schema uniqueness verification, and runtime `MasterPin`
+//! Single-master bootstrapper, schema uniqueness verification, and immutable runtime `MasterPin`
 //! defense against out-of-band `is_master` privilege tampering.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
 };
-use sea_orm_migration::SchemaManager;
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::config::Config;
@@ -18,9 +16,13 @@ use crate::crypto::{
 use crate::entities::api_key;
 
 /// Process-lifetime pinned identity of the sole legitimate Master key.
-#[derive(Clone, Default)]
+///
+/// Backed by [`OnceLock`] with **no** runtime re-election or setter: once the Master key UUID is
+/// pinned at startup (or created empty for custom fixture tests), nothing in the running process
+/// can switch mastership to another key row.
+#[derive(Clone, Default, Debug)]
 pub struct MasterPin {
-    pinned_id: Arc<RwLock<Option<Uuid>>>,
+    pinned_id: Arc<OnceLock<Uuid>>,
 }
 
 /// Newly auto-generated Master credentials returned only on first bootstrap of an empty database.
@@ -35,45 +37,50 @@ pub struct BootstrappedMaster {
 }
 
 impl MasterPin {
-    /// Creates an empty `MasterPin` (for tests constructing custom fixtures).
+    /// Creates an unpinned `MasterPin` (useful in tests or pre-bootstrap failure simulation).
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Creates a `MasterPin` locked to a known Master key UUID.
+    /// Creates a `MasterPin` permanently locked to a known Master key UUID.
     #[must_use]
     pub fn pinned(id: Uuid) -> Self {
+        let lock = OnceLock::new();
+        let _ = lock.set(id);
         Self {
-            pinned_id: Arc::new(RwLock::new(Some(id))),
+            pinned_id: Arc::new(lock),
         }
     }
 
-    /// Returns the currently pinned Master key UUID, if any.
-    pub async fn get(&self) -> Option<Uuid> {
-        *self.pinned_id.read().await
+    /// Returns the pinned Master key UUID, if set.
+    #[must_use]
+    pub fn get(&self) -> Option<Uuid> {
+        self.pinned_id.get().copied()
     }
 
-    /// Records the sole pinned Master key UUID.
-    pub async fn set(&self, id: Uuid) {
-        *self.pinned_id.write().await = Some(id);
+    /// Returns `true` iff `key_id` matches the pinned Master identity.
+    #[must_use]
+    pub fn is_master(&self, key_id: Uuid) -> bool {
+        self.get() == Some(key_id)
     }
 
-    /// Verifies that a database key row does not claim `is_master = true` while belonging to a
-    /// different row ID than the pinned Master key.
+    /// Enforces `MasterPin` integrity on an authenticated [`api_key::Model`] right after HMAC
+    /// verification succeeds.
     ///
-    /// # Errors
-    ///
-    /// Returns an error message if a rogue `is_master` row is detected.
-    pub async fn verify_caller(&self, key: &api_key::Model) -> Result<(), &'static str> {
-        if !key.is_master {
-            return Ok(());
-        }
-        let pinned = *self.pinned_id.read().await;
-        if pinned == Some(key.id) {
-            Ok(())
-        } else {
-            Err("Caller master flag failed runtime MasterPin integrity verification")
+    /// If the database row claims `is_master = true` for a UUID different from the pinned Master
+    /// (or when no Master is pinned at all), logs a security alert and **silently demotes**
+    /// `key.is_master = false` so downstream handlers treat the credential strictly as an ordinary
+    /// key without leaking a pre-auth `403` oracle or crashing.
+    pub fn authenticate(&self, key: &mut api_key::Model) {
+        if key.is_master && !self.is_master(key.id) {
+            tracing::error!(
+                key_id = %key.id,
+                prefix = %key.prefix,
+                pinned_master_id = ?self.get(),
+                "Security alert: database row has is_master=true for unpinned key; silently demoting to non-master"
+            );
+            key.is_master = false;
         }
     }
 }
@@ -90,9 +97,7 @@ pub async fn verify_and_bootstrap_master(
     config: &Config,
     cipher: &SecretCipher,
 ) -> Result<(MasterPin, Option<BootstrappedMaster>), String> {
-    let schema_manager = SchemaManager::new(db);
-    let has_index = schema_manager
-        .has_index("api_keys", "idx_api_keys_master_marker")
+    let has_index = crate::db::has_index(db, "api_keys", "idx_api_keys_master_marker")
         .await
         .map_err(|err| format!("Failed to check master_marker index: {err}"))?;
     if !has_index {
@@ -127,7 +132,9 @@ pub async fn verify_and_bootstrap_master(
         .initial_master_signing_secret
         .clone()
         .unwrap_or_else(generate_signing_secret);
-    let sealed_secret = cipher.seal(&signing_secret)?;
+    let sealed_secret = cipher
+        .seal(&signing_secret)
+        .map_err(|err| format!("Failed to seal bootstrapped master signing secret: {err}"))?;
 
     let now = Utc::now();
     let id = Uuid::new_v4();
@@ -158,4 +165,47 @@ pub async fn verify_and_bootstrap_master(
         signing_secret,
     };
     Ok((MasterPin::pinned(id), Some(bootstrapped)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_key(id: Uuid, is_master: bool) -> api_key::Model {
+        let now = Utc::now();
+        api_key::Model {
+            id,
+            name: "test".to_owned(),
+            key_hash: "0".repeat(64),
+            signing_secret: None,
+            prefix: "swl_test".to_owned(),
+            is_master,
+            parent_key_id: None,
+            bound_ips: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn master_pin_authenticate_preserves_pinned_and_demotes_impostor() {
+        let pinned_id = Uuid::new_v4();
+        let impostor_id = Uuid::new_v4();
+        let pin = MasterPin::pinned(pinned_id);
+
+        let mut legit = sample_key(pinned_id, true);
+        pin.authenticate(&mut legit);
+        assert!(legit.is_master);
+        assert!(pin.is_master(pinned_id));
+
+        let mut rogue = sample_key(impostor_id, true);
+        pin.authenticate(&mut rogue);
+        assert!(!rogue.is_master, "unpinned master flag must be demoted");
+        assert!(!pin.is_master(impostor_id));
+
+        let empty_pin = MasterPin::empty();
+        let mut unpinned_rogue = sample_key(pinned_id, true);
+        empty_pin.authenticate(&mut unpinned_rogue);
+        assert!(!unpinned_rogue.is_master);
+    }
 }

@@ -17,12 +17,20 @@ pub async fn health() -> Json<Value> {
     }))
 }
 
-/// Readiness probe verifying SQLite/SQL database connectivity.
+/// Readiness probe verifying both runtime `MasterPin` integrity and database connectivity without
+/// exposing configuration topology.
 ///
 /// # Errors
 ///
-/// Returns `500`/`503` if the database query fails.
+/// Returns `503 Service Unavailable` if `MasterPin` is unpinned or the database cannot execute a
+/// trivial query.
 pub async fn ready(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    if state.master_pin.get().is_none() {
+        return Err(AppError::ServiceUnavailable(
+            "Master API key pin is not initialized".to_owned(),
+        ));
+    }
+
     api_key::Entity::find()
         .limit(1)
         .one(&state.db)
@@ -34,7 +42,6 @@ pub async fn ready(State(state): State<AppState>) -> Result<Json<Value>, AppErro
 
     Ok(Json(json!({
         "status": "ready",
-        "service": "simply_white_list",
-        "vault_configured": state.vault_client.is_configured()
+        "service": "simply_white_list"
     })))
 }

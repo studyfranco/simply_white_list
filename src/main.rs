@@ -73,6 +73,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    state.config.trusted_proxies.prime_with_grace();
 
     if let Some(master) = bootstrapped {
         println!();

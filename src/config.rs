@@ -1,31 +1,300 @@
-//! Runtime configuration loaded from environment variables and validated eagerly on startup.
+//! Runtime configuration loaded from environment variables / Docker secrets (`_FILE` and
+//! `/run/secrets/<var>`), validated eagerly on startup, and shared [`TrustedProxies`] matcher.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use ipnet::IpNet;
 
 use crate::bound_ips::validate_bound_ips;
+use crate::dns_cache::{DnsCache, hostname_rejection};
+
+const DEFAULT_BOOT_GRACE_PERIOD: Duration = Duration::from_secs(5);
+const MASTER_HEX_LEN: usize = 64;
+
+/// Default retention period (days) for `audit_logs` before scheduled purge (`0` = keep forever).
+pub const DEFAULT_AUDIT_LOG_RETENTION_DAYS: i64 = 365;
+
+/// Default rate limit for `/public/*` and `/l/*` per client IP per minute.
+pub const DEFAULT_PUBLIC_RATE_LIMIT_PER_MINUTE: u32 = 180;
+
+/// Default rate limit for `/api/*` per client IP per minute.
+pub const DEFAULT_API_RATE_LIMIT_PER_MINUTE: u32 = 300;
+
+/// Reads a configuration secret using Docker/container precedence:
+///
+/// 1. `<VAR>_FILE` path contents (trimmed, ignored if empty),
+/// 2. `/run/secrets/<var_lowercase>` contents (trimmed, ignored if empty),
+/// 3. `<VAR>` environment variable (trimmed, ignored if empty).
+#[must_use]
+pub fn get_secret_or_env(var_name: &str) -> Option<String> {
+    read_secret_or_env_with(
+        var_name,
+        &|name| env::var(name).ok(),
+        Path::new("/run/secrets"),
+    )
+}
+
+fn read_secret_or_env_with<F>(var_name: &str, get_env: &F, secrets_dir: &Path) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let file_var = format!("{var_name}_FILE");
+    if let Some(raw_path) = get_env(&file_var) {
+        let trimmed_path = raw_path.trim();
+        if !trimmed_path.is_empty() {
+            match std::fs::read_to_string(trimmed_path) {
+                Ok(content) => {
+                    let trimmed = content.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        env_var = %file_var,
+                        path = trimmed_path,
+                        error = %err,
+                        "Failed reading secret file referenced by _FILE variable"
+                    );
+                }
+            }
+        }
+    }
+
+    let default_secret_path = secrets_dir.join(var_name.to_ascii_lowercase());
+    if let Ok(content) = std::fs::read_to_string(&default_secret_path) {
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+
+    get_env(var_name)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// One validated `TRUSTED_PROXIES` matcher entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProxyMatcher {
+    /// Static IPv4/IPv6 host or CIDR range.
+    Network(IpNet),
+    /// Dynamic hostname (resolved through [`DnsCache`] with `30s` positive / `5s` negative TTL).
+    Hostname(String),
+}
+
+impl ProxyMatcher {
+    /// Returns the human/operator representation serialized by `GET /api/settings`.
+    #[must_use]
+    pub fn as_display_string(&self) -> String {
+        match self {
+            Self::Network(net) => net.to_string(),
+            Self::Hostname(host) => host.clone(),
+        }
+    }
+}
+
+/// Dynamic/static trusted reverse-proxy boundary (`TRUSTED_PROXIES`), supporting bare IPs, CIDRs,
+/// and Docker container/service hostnames (including single-label names & underscores).
+#[derive(Clone, Debug, Default)]
+pub struct TrustedProxies {
+    matchers: Arc<Vec<ProxyMatcher>>,
+    static_nets: Arc<Vec<IpNet>>,
+    hostnames: Arc<Vec<String>>,
+    dns_cache: DnsCache,
+}
+
+impl TrustedProxies {
+    /// Builds [`TrustedProxies`] from parsed [`ProxyMatcher`] items sharing `dns_cache`.
+    #[must_use]
+    pub fn from_matchers(matchers: Vec<ProxyMatcher>, dns_cache: DnsCache) -> Self {
+        let static_nets: Vec<IpNet> = matchers
+            .iter()
+            .filter_map(|m| match m {
+                ProxyMatcher::Network(net) => Some(*net),
+                ProxyMatcher::Hostname(_) => None,
+            })
+            .collect();
+        let hostnames: Vec<String> = matchers
+            .iter()
+            .filter_map(|m| match m {
+                ProxyMatcher::Hostname(name) => Some(name.clone()),
+                ProxyMatcher::Network(_) => None,
+            })
+            .collect();
+
+        Self {
+            matchers: Arc::new(matchers),
+            static_nets: Arc::new(static_nets),
+            hostnames: Arc::new(hostnames),
+            dns_cache,
+        }
+    }
+
+    /// Parses comma-separated `TRUSTED_PROXIES` text (empty/None yields trust-nothing default).
+    ///
+    /// # Errors
+    ///
+    /// Fails loudly if any non-empty item is neither a valid IP/CIDR nor a valid DNS/Docker
+    /// hostname (catching typos such as `10.0.0.256` or `10.0.0.0/99`).
+    pub fn parse(raw: Option<&str>, dns_cache: DnsCache) -> Result<Self, String> {
+        let Some(list) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::from_matchers(Vec::new(), dns_cache));
+        };
+
+        let mut matchers = Vec::new();
+        for part in list.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if let Ok(net) = IpNet::from_str(token) {
+                matchers.push(ProxyMatcher::Network(normalize_ipnet(net)));
+            } else if let Ok(ip) = std::net::IpAddr::from_str(token) {
+                matchers.push(ProxyMatcher::Network(IpNet::from(ip.to_canonical())));
+            } else if let Some(reason) = hostname_rejection(token) {
+                return Err(format!("Invalid TRUSTED_PROXIES entry '{token}': {reason}"));
+            } else {
+                matchers.push(ProxyMatcher::Hostname(token.to_ascii_lowercase()));
+            }
+        }
+        Ok(Self::from_matchers(matchers, dns_cache))
+    }
+
+    /// Parses a comma-separated list with a fresh [`DnsCache`] (convenient for tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if any entry is invalid.
+    pub fn parse_list(raw: &str) -> Result<Self, String> {
+        Self::parse(Some(raw), DnsCache::new())
+    }
+
+    /// Constructs a static-only [`TrustedProxies`] from pre-parsed networks.
+    #[must_use]
+    pub fn from_networks(nets: Vec<IpNet>) -> Self {
+        let matchers = nets
+            .into_iter()
+            .map(|n| ProxyMatcher::Network(normalize_ipnet(n)))
+            .collect();
+        Self::from_matchers(matchers, DnsCache::new())
+    }
+
+    /// Returns `true` when no trusted proxies are configured (forwarding headers ignored).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.matchers.is_empty()
+    }
+
+    /// Returns a reference to the shared [`DnsCache`].
+    #[must_use]
+    pub const fn dns_cache(&self) -> &DnsCache {
+        &self.dns_cache
+    }
+
+    /// Returns the configured proxy entries formatted for `GET /api/settings`.
+    #[must_use]
+    pub fn display_entries(&self) -> Vec<String> {
+        self.matchers
+            .iter()
+            .map(ProxyMatcher::as_display_string)
+            .collect()
+    }
+
+    /// Resolves all static networks plus any currently-resolved hostname entries.
+    pub async fn resolved_networks(&self) -> Vec<IpNet> {
+        if self.hostnames.is_empty() {
+            return (*self.static_nets).clone();
+        }
+        let mut all = (*self.static_nets).clone();
+        for host in self.hostnames.iter() {
+            all.extend(self.dns_cache.resolve_nets(host).await);
+        }
+        all
+    }
+
+    /// Primes hostname resolution once at boot and, if any hostname failed (e.g. Docker DNS race),
+    /// schedules one background retry after a short grace period without blocking startup.
+    pub fn prime_with_grace(&self) {
+        if self.hostnames.is_empty() {
+            return;
+        }
+        let proxies = self.clone();
+        tokio::spawn(async move {
+            let mut failed = Vec::new();
+            for host in proxies.hostnames.iter() {
+                if proxies.dns_cache.force_resolve_nets(host).await.is_empty() {
+                    failed.push(host.clone());
+                }
+            }
+            if failed.is_empty() {
+                tracing::info!(
+                    count = proxies.hostnames.len(),
+                    "All TRUSTED_PROXIES hostname entries resolved at startup"
+                );
+                return;
+            }
+            tracing::warn!(
+                unresolved = ?failed,
+                grace_secs = DEFAULT_BOOT_GRACE_PERIOD.as_secs(),
+                "Some TRUSTED_PROXIES hostnames failed startup DNS lookup; retrying after grace period"
+            );
+            tokio::time::sleep(DEFAULT_BOOT_GRACE_PERIOD).await;
+            let mut still_failing = Vec::new();
+            for host in &failed {
+                if proxies.dns_cache.force_resolve_nets(host).await.is_empty() {
+                    still_failing.push(host.clone());
+                }
+            }
+            if still_failing.is_empty() {
+                tracing::info!("All TRUSTED_PROXIES hostnames resolved after boot grace period");
+            } else {
+                tracing::error!(
+                    unresolved = ?still_failing,
+                    "TRUSTED_PROXIES hostnames remain unresolvable after boot grace period; continuing without trusting unresolved names"
+                );
+            }
+        });
+    }
+}
+
+fn normalize_ipnet(net: IpNet) -> IpNet {
+    match net.addr().to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            if let IpNet::V6(v6net) = net {
+                let prefix = v6net.prefix_len().saturating_sub(96).min(32);
+                if let Ok(v4net) = ipnet::Ipv4Net::new(v4, prefix) {
+                    return IpNet::V4(v4net.trunc());
+                }
+            }
+            net.trunc()
+        }
+        std::net::IpAddr::V6(_) => net.trunc(),
+    }
+}
 
 /// Validated runtime configuration for `simply_white_list`.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Bind host address (`HOST`, default `"0.0.0.0"`).
+    /// Bind host address (`BIND_HOST`, fallback `HOST`, default `"0.0.0.0"`).
     pub host: String,
     /// Bind port (`PORT`, default `3004`).
     pub port: u16,
-    /// `SeaORM` database connection string (`DATABASE_URL`).
+    /// `SeaORM` database connection string (`DATABASE_URL` or `DATABASE_URL_FILE`).
     pub database_url: String,
-    /// Maximum HTTP request body size in bytes (`MAX_BODY_SIZE_MIB`, clamped 1..=16 MiB).
+    /// Maximum HTTP request body size in bytes (`MAX_BODY_SIZE_MIB`, clamped `1..=16` MiB).
     pub max_body_bytes: usize,
-    /// Raw `WHITELIST_ENCRYPTION_KEY` (or alias `SIGNING_SECRET_KEY`).
+    /// Raw `WHITELIST_ENCRYPTION_KEY` (or alias `SIGNING_SECRET_KEY`, `_FILE` supported).
     pub encryption_key_raw: Option<String>,
     /// Linked `simply_ip_vault` base URL (`VAULT_BASE_URL`).
     pub vault_base_url: Option<String>,
-    /// Linked `simply_ip_vault` API key (`VAULT_API_KEY`).
+    /// Linked `simply_ip_vault` API key (`VAULT_API_KEY` or `_FILE`).
     pub vault_api_key: Option<String>,
-    /// Linked `simply_ip_vault` signing secret (`VAULT_SIGNING_SECRET`).
+    /// Linked `simply_ip_vault` signing secret (`VAULT_SIGNING_SECRET` or `_FILE`).
     pub vault_signing_secret: Option<String>,
     /// HTTP timeout in seconds when talking to `simply_ip_vault` (`VAULT_TIMEOUT_SECONDS`).
     pub vault_timeout_secs: u64,
@@ -35,11 +304,13 @@ pub struct Config {
     pub ipv4_probe_url: Option<String>,
     /// Optional IPv6-only probe endpoint URL (`IPV6_PROBE_URL`).
     pub ipv6_probe_url: Option<String>,
-    /// CORS origin header emitted on `/public/probe` (`PROBE_ALLOWED_ORIGIN`, default `"*"`).
-    pub probe_allowed_origin: String,
+    /// Explicit CORS origin header emitted on `/public/probe` (`PROBE_ALLOWED_ORIGIN`).
+    ///
+    /// `None` by default (never emits wildcard `Access-Control-Allow-Origin: *`).
+    pub probe_allowed_origin: Option<String>,
     /// Validity window in seconds for signed probe tokens (`PROBE_TOKEN_TTL_SECONDS`).
     pub probe_token_ttl_secs: u64,
-    /// Optional explicit HMAC secret for probe proof tokens (`PROBE_SIGNING_SECRET`).
+    /// Optional explicit HMAC secret for probe proof tokens (`PROBE_SIGNING_SECRET` or `_FILE`).
     pub probe_signing_secret: Option<String>,
     /// Default whitelist link validity TTL in hours (`DEFAULT_LINK_TTL_HOURS`, default `24`).
     pub default_link_ttl_hours: i64,
@@ -55,36 +326,45 @@ pub struct Config {
     /// Maximum allowed IP whitelist grant duration in days (`MAX_WHITELIST_DURATION_DAYS`,
     /// default `0` = unlimited/infinite permitted).
     pub max_whitelist_duration_days: i32,
-    /// Hour of day (local container time, 0..=23) when the daily whitelist cleanup cron runs
+    /// Hour of day (local container time, `0..=23`) when the daily cleanup cron runs
     /// (`WHITELIST_CLEANUP_HOUR`, default `5`).
     pub whitelist_cleanup_hour: u32,
-    /// Minute of hour (0..=59) for the daily cleanup cron (`WHITELIST_CLEANUP_MINUTE`, default `0`).
+    /// Minute of hour (`0..=59`) for the daily cleanup cron (`WHITELIST_CLEANUP_MINUTE`, default `0`).
     pub whitelist_cleanup_minute: u32,
+    /// Retention in days for audit log entries (`AUDIT_LOG_RETENTION_DAYS`, default `365`; `0` =
+    /// disabled).
+    pub audit_log_retention_days: i64,
     /// Whether the Master key may bypass `MAX_LINK_*` / `MAX_WHITELIST_DURATION_DAYS` ceilings.
     pub master_bypass_link_limits: bool,
-    /// Trusted proxy CIDRs permitted to supply forwarding headers (`TRUSTED_PROXIES`).
-    pub trusted_proxies: Vec<IpNet>,
+    /// Trusted proxy CIDRs / IPs / hostnames permitted to supply forwarding headers.
+    pub trusted_proxies: TrustedProxies,
     /// Optional CIDR/IP/hostname ACL applied to the auto-bootstrapped Master key.
     pub bootstrap_subnet: Option<String>,
-    /// Optional fixed API key secret used only when bootstrapping an empty database.
+    /// Optional fixed 64-hex API key used only when bootstrapping an empty database (`_FILE` ok).
     pub initial_master_key: Option<String>,
-    /// Optional fixed signing secret used only when bootstrapping an empty database.
+    /// Optional fixed 64-hex signing secret used only when bootstrapping (`_FILE` ok).
     pub initial_master_signing_secret: Option<String>,
+    /// Maximum requests per minute per client IP for `/public/*` and `/l/*` (`default 180`).
+    pub public_rate_limit_per_minute: u32,
+    /// Maximum requests per minute per client IP for `/api/*` (`default 300`).
+    pub api_rate_limit_per_minute: u32,
     /// Directory containing static `WebUI` assets (`STATIC_DIR`, default `"static"`).
     pub static_dir: PathBuf,
 }
 
 impl Config {
-    /// Reads and validates configuration from process environment variables.
+    /// Reads and validates configuration from environment variables and Docker secret files.
     ///
     /// # Errors
     ///
-    /// Returns a descriptive error string when numeric bounds, URLs, `TRUSTED_PROXIES`, or
-    /// `BOOTSTRAP_SUBNET` fail validation.
+    /// Returns a descriptive error string when numeric bounds, URLs, `INITIAL_MASTER_*` hex
+    /// secrets, `TRUSTED_PROXIES`, `PROBE_ALLOWED_ORIGIN`, or `BOOTSTRAP_SUBNET` fail validation.
     pub fn from_env() -> Result<Self, String> {
-        let host = env_non_empty("HOST").unwrap_or_else(|| "0.0.0.0".to_owned());
+        let host = env_non_empty("BIND_HOST")
+            .or_else(|| env_non_empty("HOST"))
+            .unwrap_or_else(|| "0.0.0.0".to_owned());
         let port = parse_u16_env("PORT", 3004)?;
-        let database_url = env_non_empty("DATABASE_URL")
+        let database_url = get_secret_or_env("DATABASE_URL")
             .unwrap_or_else(|| "sqlite://simply_white_list.db?mode=rwc".to_owned());
 
         let mib = parse_i64_env("MAX_BODY_SIZE_MIB", 1)?.clamp(1, 16);
@@ -93,21 +373,42 @@ impl Config {
             * 1024
             * 1024;
 
-        let encryption_key_raw = env_non_empty("WHITELIST_ENCRYPTION_KEY")
-            .or_else(|| env_non_empty("SIGNING_SECRET_KEY"));
+        let encryption_key_raw = get_secret_or_env("WHITELIST_ENCRYPTION_KEY")
+            .or_else(|| get_secret_or_env("SIGNING_SECRET_KEY"));
 
         let vault = parse_vault_config()?;
         let probe = parse_probe_config()?;
         let policy = parse_policy_config()?;
 
-        let trusted_proxies = parse_trusted_proxies(env_non_empty("TRUSTED_PROXIES").as_deref())?;
+        let dns_cache = DnsCache::new();
+        let trusted_proxies =
+            TrustedProxies::parse(env_non_empty("TRUSTED_PROXIES").as_deref(), dns_cache)?;
         let bootstrap_subnet = match env_non_empty("BOOTSTRAP_SUBNET") {
             Some(raw) => validate_bound_ips(&raw)
                 .map_err(|err| format!("Invalid BOOTSTRAP_SUBNET: {err}"))?,
             None => None,
         };
-        let initial_master_key = env_non_empty("INITIAL_MASTER_KEY");
-        let initial_master_signing_secret = env_non_empty("INITIAL_MASTER_SIGNING_SECRET");
+
+        let initial_master_key = get_secret_or_env("INITIAL_MASTER_KEY");
+        if let Some(ref key) = initial_master_key {
+            validate_hex_256("INITIAL_MASTER_KEY", key)?;
+        }
+        let initial_master_signing_secret = get_secret_or_env("INITIAL_MASTER_SIGNING_SECRET");
+        if let Some(ref secret) = initial_master_signing_secret {
+            validate_hex_256("INITIAL_MASTER_SIGNING_SECRET", secret)?;
+        }
+
+        let public_rate_limit_per_minute = parse_u32_env(
+            "PUBLIC_RATE_LIMIT_PER_MINUTE",
+            DEFAULT_PUBLIC_RATE_LIMIT_PER_MINUTE,
+        )?
+        .max(1);
+        let api_rate_limit_per_minute = parse_u32_env(
+            "API_RATE_LIMIT_PER_MINUTE",
+            DEFAULT_API_RATE_LIMIT_PER_MINUTE,
+        )?
+        .max(1);
+
         let static_dir =
             PathBuf::from(env_non_empty("STATIC_DIR").unwrap_or_else(|| "static".to_owned()));
 
@@ -135,11 +436,14 @@ impl Config {
             max_whitelist_duration_days: policy.max_whitelist_duration_days,
             whitelist_cleanup_hour: policy.whitelist_cleanup_hour,
             whitelist_cleanup_minute: policy.whitelist_cleanup_minute,
+            audit_log_retention_days: policy.audit_log_retention_days,
             master_bypass_link_limits: policy.master_bypass_link_limits,
             trusted_proxies,
             bootstrap_subnet,
             initial_master_key,
             initial_master_signing_secret,
+            public_rate_limit_per_minute,
+            api_rate_limit_per_minute,
             static_dir,
         })
     }
@@ -154,6 +458,16 @@ impl Config {
     }
 }
 
+fn validate_hex_256(name: &str, raw: &str) -> Result<(), String> {
+    if raw.len() != MASTER_HEX_LEN || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{name} must be exactly {MASTER_HEX_LEN} hexadecimal characters (32 bytes); got {} chars",
+            raw.chars().count()
+        ));
+    }
+    Ok(())
+}
+
 struct VaultConfig {
     base_url: Option<String>,
     api_key: Option<String>,
@@ -165,7 +479,7 @@ struct VaultConfig {
 struct ProbeConfig {
     ipv4_url: Option<String>,
     ipv6_url: Option<String>,
-    allowed_origin: String,
+    allowed_origin: Option<String>,
     token_ttl_secs: u64,
     signing_secret: Option<String>,
 }
@@ -179,6 +493,7 @@ struct PolicyConfig {
     max_whitelist_duration_days: i32,
     whitelist_cleanup_hour: u32,
     whitelist_cleanup_minute: u32,
+    audit_log_retention_days: i64,
     master_bypass_link_limits: bool,
 }
 
@@ -187,8 +502,8 @@ fn parse_vault_config() -> Result<VaultConfig, String> {
         .map(|u| validate_http_url("VAULT_BASE_URL", &u))
         .transpose()?
         .map(|u| u.trim_end_matches('/').to_owned());
-    let api_key = env_non_empty("VAULT_API_KEY");
-    let signing_secret = env_non_empty("VAULT_SIGNING_SECRET");
+    let api_key = get_secret_or_env("VAULT_API_KEY");
+    let signing_secret = get_secret_or_env("VAULT_SIGNING_SECRET");
     let timeout_secs = u64::try_from(parse_i64_env("VAULT_TIMEOUT_SECONDS", 10)?.clamp(1, 60))
         .map_err(|_| "Invalid VAULT_TIMEOUT_SECONDS".to_owned())?;
     let delete_hard = parse_bool_env("VAULT_DELETE_HARD", false)?;
@@ -208,11 +523,20 @@ fn parse_probe_config() -> Result<ProbeConfig, String> {
     let ipv6_url = env_non_empty("IPV6_PROBE_URL")
         .map(|u| validate_http_url("IPV6_PROBE_URL", &u))
         .transpose()?;
-    let allowed_origin = env_non_empty("PROBE_ALLOWED_ORIGIN").unwrap_or_else(|| "*".to_owned());
+    let allowed_origin = match env_non_empty("PROBE_ALLOWED_ORIGIN") {
+        None => None,
+        Some(raw) if raw == "*" => {
+            tracing::warn!(
+                "Ignoring wildcard PROBE_ALLOWED_ORIGIN='*'; CORS will only be emitted when set to an explicit http(s) origin"
+            );
+            None
+        }
+        Some(raw) => Some(validate_origin("PROBE_ALLOWED_ORIGIN", &raw)?),
+    };
     let token_ttl_secs =
         u64::try_from(parse_i64_env("PROBE_TOKEN_TTL_SECONDS", 120)?.clamp(15, 900))
             .map_err(|_| "Invalid PROBE_TOKEN_TTL_SECONDS".to_owned())?;
-    let signing_secret = env_non_empty("PROBE_SIGNING_SECRET");
+    let signing_secret = get_secret_or_env("PROBE_SIGNING_SECRET");
     Ok(ProbeConfig {
         ipv4_url,
         ipv6_url,
@@ -220,6 +544,28 @@ fn parse_probe_config() -> Result<ProbeConfig, String> {
         token_ttl_secs,
         signing_secret,
     })
+}
+
+fn validate_origin(name: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| {
+            format!("{name} must be an explicit http:// or https:// origin (got '{raw}')")
+        })?;
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('*')
+        || rest.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "{name} must contain only scheme://host[:port] without paths or wildcards (got '{raw}')"
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn parse_policy_config() -> Result<PolicyConfig, String> {
@@ -259,6 +605,12 @@ fn parse_policy_config() -> Result<PolicyConfig, String> {
         return Err("WHITELIST_CLEANUP_MINUTE must be between 0 and 59".to_owned());
     }
 
+    let audit_log_retention_days =
+        parse_i64_env("AUDIT_LOG_RETENTION_DAYS", DEFAULT_AUDIT_LOG_RETENTION_DAYS)?;
+    if audit_log_retention_days < 0 {
+        return Err("AUDIT_LOG_RETENTION_DAYS must be >= 0 (0 disables pruning)".to_owned());
+    }
+
     let master_bypass_link_limits = parse_bool_env("MASTER_BYPASS_LINK_LIMITS", false)?;
     Ok(PolicyConfig {
         default_link_ttl_hours,
@@ -269,6 +621,7 @@ fn parse_policy_config() -> Result<PolicyConfig, String> {
         max_whitelist_duration_days,
         whitelist_cleanup_hour,
         whitelist_cleanup_minute,
+        audit_log_retention_days,
         master_bypass_link_limits,
     })
 }
@@ -359,23 +712,94 @@ fn validate_http_url(name: &str, raw: &str) -> Result<String, String> {
     Ok(raw.to_owned())
 }
 
-fn parse_trusted_proxies(raw: Option<&str>) -> Result<Vec<IpNet>, String> {
-    let Some(list) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(Vec::new());
-    };
-    let mut nets = Vec::new();
-    for entry in list.split(',') {
-        let token = entry.trim();
-        if token.is_empty() {
-            continue;
-        }
-        if let Ok(net) = IpNet::from_str(token) {
-            nets.push(net);
-        } else if let Ok(ip) = std::net::IpAddr::from_str(token) {
-            nets.push(IpNet::from(ip.to_canonical()));
-        } else {
-            return Err(format!("Invalid TRUSTED_PROXIES entry: '{token}'"));
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    #[test]
+    fn secret_or_env_respects_file_then_run_secrets_then_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let explicit_file = dir.path().join("explicit_secret");
+        std::fs::File::create(&explicit_file)
+            .expect("create")
+            .write_all(b"  from_explicit_file\n")
+            .expect("write");
+
+        let default_secret = dir.path().join("vault_api_key");
+        std::fs::File::create(&default_secret)
+            .expect("create")
+            .write_all(b"from_run_secrets\n")
+            .expect("write");
+
+        let mut env_map = HashMap::new();
+        env_map.insert(
+            "VAULT_API_KEY_FILE".to_owned(),
+            explicit_file.display().to_string(),
+        );
+        env_map.insert("VAULT_API_KEY".to_owned(), "from_env".to_owned());
+
+        assert_eq!(
+            read_secret_or_env_with(
+                "VAULT_API_KEY",
+                &|k: &str| env_map.get(k).cloned(),
+                dir.path()
+            )
+            .as_deref(),
+            Some("from_explicit_file")
+        );
+
+        env_map.remove("VAULT_API_KEY_FILE");
+        assert_eq!(
+            read_secret_or_env_with(
+                "VAULT_API_KEY",
+                &|k: &str| env_map.get(k).cloned(),
+                dir.path()
+            )
+            .as_deref(),
+            Some("from_run_secrets")
+        );
+
+        std::fs::remove_file(&default_secret).expect("remove");
+        assert_eq!(
+            read_secret_or_env_with(
+                "VAULT_API_KEY",
+                &|k: &str| env_map.get(k).cloned(),
+                dir.path()
+            )
+            .as_deref(),
+            Some("from_env")
+        );
     }
-    Ok(nets)
+
+    #[test]
+    fn initial_master_hex_validation_enforces_strict_64_hex() {
+        assert!(validate_hex_256("INITIAL_MASTER_KEY", &"a".repeat(64)).is_ok());
+        assert!(validate_hex_256("INITIAL_MASTER_KEY", "short").is_err());
+        assert!(validate_hex_256("INITIAL_MASTER_KEY", &"z".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn trusted_proxies_accepts_docker_hostnames_and_rejects_typos() {
+        let parsed = TrustedProxies::parse_list("127.0.0.1, 10.0.0.0/8, traefik_proxy, localhost")
+            .expect("valid list");
+        assert_eq!(
+            parsed.display_entries(),
+            vec!["127.0.0.1/32", "10.0.0.0/8", "traefik_proxy", "localhost",]
+        );
+        assert!(TrustedProxies::parse_list("10.0.0.256").is_err());
+        assert!(TrustedProxies::parse_list("10.0.0.0/99").is_err());
+    }
+
+    #[test]
+    fn origin_validation_strips_trailing_slash_and_rejects_wildcards_or_paths() {
+        assert_eq!(
+            validate_origin("PROBE_ALLOWED_ORIGIN", "https://wl.example.com/").expect("ok"),
+            "https://wl.example.com"
+        );
+        assert!(validate_origin("PROBE_ALLOWED_ORIGIN", "https://wl.example.com/path").is_err());
+        assert!(validate_origin("PROBE_ALLOWED_ORIGIN", "https://*.example.com").is_err());
+        assert!(validate_origin("PROBE_ALLOWED_ORIGIN", "wl.example.com").is_err());
+    }
 }

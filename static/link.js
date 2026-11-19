@@ -13,6 +13,39 @@
         v6ProofToken: null
     };
 
+    function isPrivateOrReservedIp(ip) {
+        if (!ip || typeof ip !== 'string') return false;
+        const clean = ip.split('/')[0].trim().toLowerCase();
+        if (/^(\d{1,3}\.){3}\d{1,3}$/.test(clean)) {
+            const parts = clean.split('.').map(Number);
+            if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+            if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+            if (parts[0] === 192 && parts[1] === 168) return true;
+            if (parts[0] === 169 && parts[1] === 254) return true;
+            if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+            return false;
+        }
+        return (
+            clean === '::1' ||
+            clean.startsWith('fc') ||
+            clean.startsWith('fd') ||
+            clean.startsWith('fe80:')
+        );
+    }
+
+    function unavailableMessage(status) {
+        switch (status) {
+            case 'revoked':
+                return 'This whitelist invitation has been revoked by an administrator.';
+            case 'expired':
+                return 'This whitelist invitation has expired and can no longer be used.';
+            case 'exhausted':
+                return 'This whitelist invitation has already reached its maximum number of uses.';
+            default:
+                return `This whitelist invitation is no longer active (${status || 'unavailable'}).`;
+        }
+    }
+
     async function runProbe(url, expectedFamily, chipEl) {
         if (!url) {
             chipEl.textContent = 'Direct connection fallback';
@@ -28,8 +61,12 @@
                 return null;
             }
             chipEl.textContent = data.normalized_ip;
-            chipEl.className = 'probe-chip-value badge-success';
-            return data.proof_token;
+            chipEl.className = 'probe-chip-value badge badge-success';
+            return {
+                proofToken: data.proof_token,
+                isPrivate: data.is_private === true || (data.is_private === undefined && isPrivateOrReservedIp(data.normalized_ip)),
+                ip: data.normalized_ip
+            };
         } catch {
             chipEl.textContent = 'Not reachable on this network';
             chipEl.className = 'probe-chip-value text-muted';
@@ -59,19 +96,29 @@
             }
 
             if (!info.active) {
-                el('link-unavailable').textContent = `This whitelist link is unavailable (status: ${info.status}).`;
+                el('link-unavailable').textContent = unavailableMessage(info.status);
                 el('link-unavailable').classList.remove('hidden');
                 return;
             }
 
             el('link-form-section').classList.remove('hidden');
 
-            const [v4Tok, v6Tok] = await Promise.all([
+            const [v4Res, v6Res] = await Promise.all([
                 runProbe(info.ipv4_probe_url, 'v4', el('probe-v4-status')),
                 runProbe(info.ipv6_probe_url, 'v6', el('probe-v6-status'))
             ]);
-            probeState.v4ProofToken = v4Tok;
-            probeState.v6ProofToken = v6Tok;
+            probeState.v4ProofToken = v4Res ? v4Res.proofToken : null;
+            probeState.v6ProofToken = v6Res ? v6Res.proofToken : null;
+
+            const lanWarn = el('probe-lan-warning');
+            const privateFound = (v4Res && v4Res.isPrivate) || (v6Res && v6Res.isPrivate);
+            if (privateFound && info.allow_private_ips === false) {
+                lanWarn.textContent =
+                    'A local/private IP address was detected, and this link only accepts public IP addresses. Private addresses will be ignored unless at least one public IP is reachable.';
+                lanWarn.classList.remove('hidden');
+            } else {
+                lanWarn.classList.add('hidden');
+            }
         } catch {
             el('link-loading').classList.add('hidden');
             el('link-unavailable').textContent = 'Unable to contact whitelist server.';
@@ -83,7 +130,10 @@
         ev.preventDefault();
         el('submit-error').classList.add('hidden');
         const submitBtn = el('submit-btn');
+        const defaultBtnLabel = submitBtn.dataset.defaultLabel || submitBtn.textContent;
+        submitBtn.dataset.defaultLabel = defaultBtnLabel;
         submitBtn.disabled = true;
+        submitBtn.textContent = 'Registering...';
 
         try {
             const resp = await fetch(`${mountBase}/public/links/${encodeURIComponent(token)}/submit`, {
@@ -99,7 +149,11 @@
             if (!resp.ok) {
                 el('submit-error').textContent = data.error || `Registration failed (HTTP ${resp.status})`;
                 el('submit-error').classList.remove('hidden');
+                if (probeState.v4ProofToken || probeState.v6ProofToken) {
+                    await initializePage().catch(() => {});
+                }
                 submitBtn.disabled = false;
+                submitBtn.textContent = defaultBtnLabel;
                 return;
             }
 
@@ -110,7 +164,10 @@
             if (data.whitelist_expires_at) {
                 let formattedExpiry = data.whitelist_expires_at;
                 try {
-                    formattedExpiry = new Date(data.whitelist_expires_at).toLocaleString();
+                    const parsed = new Date(data.whitelist_expires_at);
+                    formattedExpiry = Number.isNaN(parsed.getTime())
+                        ? data.whitelist_expires_at
+                        : parsed.toLocaleString();
                 } catch {
                     formattedExpiry = data.whitelist_expires_at;
                 }
@@ -129,7 +186,11 @@
         } catch {
             el('submit-error').textContent = 'Network error while submitting request.';
             el('submit-error').classList.remove('hidden');
+            if (probeState.v4ProofToken || probeState.v6ProofToken) {
+                await initializePage().catch(() => {});
+            }
             submitBtn.disabled = false;
+            submitBtn.textContent = defaultBtnLabel;
         }
     });
 

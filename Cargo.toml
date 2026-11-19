@@ -2,14 +2,13 @@
 name = "simply_white_list"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
 
 [lints.rust]
-unsafe_code = "warn"
+unsafe_code = "forbid"
 
 [lints.clippy]
-all = "warn"
-pedantic = "warn"
+all = { level = "warn", priority = -2 }
+pedantic = { level = "warn", priority = -1 }
 
 [dependencies]
 axum = "0.8"
@@ -30,7 +29,7 @@ hmac = "0.13"
 tower-http = { version = "0.7", features = ["fs", "trace"] }
 hex = "0.4"
 rand = "0.10"
-reqwest = { version = "0.13", features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 thiserror = "2"
 dotenvy = "0.15"
 # Needed directly to name `log::LevelFilter` in `ConnectOptions::sqlx_logging_level`.

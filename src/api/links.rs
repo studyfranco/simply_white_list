@@ -241,7 +241,7 @@ pub async fn create_link(
     let raw_token = generate_link_token();
     let token_hash = sha256_hex(raw_token.as_bytes());
     let token_prefix = safe_prefix(&raw_token);
-    let token_ciphertext = state.cipher.seal(&raw_token).map_err(AppError::Internal)?;
+    let token_ciphertext = state.cipher.seal(&raw_token)?;
 
     let now = Utc::now();
     let expires_at = now + Duration::seconds(ttl_secs);

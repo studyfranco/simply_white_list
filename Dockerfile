@@ -18,17 +18,18 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --shell /usr/sbin/nologin appuser
+    && groupadd --gid 1129 --system appuser \
+    && useradd --uid 1129 --gid 1129 --system --create-home --shell /usr/sbin/nologin appuser
 
 WORKDIR /app
-RUN mkdir -p /app/data && chown -R appuser:appuser /app
+RUN mkdir -p /app/data && chown -R 1129:1129 /app
 
 COPY --from=builder /usr/src/simply_white_list/target/release/simply_white_list /usr/local/bin/simply_white_list
 COPY --from=builder /usr/src/simply_white_list/static /app/static
 
-USER appuser
+USER 1129:1129
 
-ENV HOST=0.0.0.0 \
+ENV BIND_HOST=0.0.0.0 \
     PORT=3004 \
     DATABASE_URL=sqlite:///app/data/simply_white_list.db?mode=rwc \
     STATIC_DIR=/app/static \
@@ -36,7 +37,7 @@ ENV HOST=0.0.0.0 \
 
 EXPOSE 3004
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD curl -fsS http://127.0.0.1:3004/ready || exit 1
 
 CMD ["/usr/local/bin/simply_white_list"]

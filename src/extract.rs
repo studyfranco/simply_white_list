@@ -83,3 +83,78 @@ where
         Ok(Self(value))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use serde::Deserialize;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    #[derive(Deserialize)]
+    struct SampleBody {
+        name: String,
+    }
+
+    #[derive(Deserialize)]
+    struct SampleQuery {
+        limit: u32,
+    }
+
+    #[tokio::test]
+    async fn strict_extractors_map_rejections_to_400_json() {
+        let app = Router::new()
+            .route(
+                "/json",
+                post(|StrictJson(b): StrictJson<SampleBody>| async move { b.name }),
+            )
+            .route(
+                "/path/{id}",
+                get(|StrictPath(id): StrictPath<Uuid>| async move { id.to_string() }),
+            )
+            .route(
+                "/query",
+                get(|StrictQuery(q): StrictQuery<SampleQuery>| async move { q.limit.to_string() }),
+            );
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/json")
+                    .body(Body::from("{bad json"))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/path/not-a-uuid")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/query?limit=abc")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+}

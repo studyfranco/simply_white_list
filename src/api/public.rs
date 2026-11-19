@@ -1,14 +1,15 @@
-//! Unauthenticated public endpoints for whitelist link landing pages, dual-stack IP probing,
-//! and visitor IP submission.
+//! Unauthenticated public endpoints for whitelist link landing pages, challenge-bound
+//! dual-stack IP probing, and visitor IP submission.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    CACHE_CONTROL, CONTENT_TYPE,
+    CACHE_CONTROL, CONTENT_TYPE, VARY,
 };
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -16,6 +17,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter,
+    SqliteTransactionMode, TransactionOptions, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -23,17 +25,26 @@ use uuid::Uuid;
 use crate::api::audit::{AuditActor, create_audit_log};
 use crate::api::guards::sanitize_single_line;
 use crate::api::links::compute_link_status;
-use crate::cleanup::{compute_whitelist_expiry, sync_grant_expiration};
+use crate::cleanup::{compute_whitelist_expiry, sync_grant_expiration_with_conn};
 use crate::crypto::sha256_hex;
-use crate::entities::{api_key, link_usage, whitelist_link};
-use crate::error::AppError;
-use crate::extract::{StrictJson, StrictPath};
+use crate::entities::{api_key, link_usage, vault_group_permission, whitelist_link};
+use crate::error::{AppError, is_transient_lock_error};
+use crate::extract::{StrictJson, StrictPath, StrictQuery};
 use crate::ip_detect::{
     IpFamily, ProbeTokenError, normalize_for_probe, normalize_for_whitelist, sign_probe_token,
     verify_probe_token,
 };
 use crate::middleware::{extract_peer_ip, resolve_client_ip};
 use crate::state::AppState;
+
+const SUBMIT_LOCK_RETRY_ATTEMPTS: usize = 3;
+
+/// Optional query parameters for `GET /public/probe`.
+#[derive(Debug, Deserialize)]
+pub struct ProbeQuery {
+    /// Ephemeral single-use challenge emitted by `GET /public/links/{token}`.
+    pub challenge: Option<String>,
+}
 
 /// Non-sensitive status payload returned by `GET /public/links/{token}` before consumption.
 /// Deliberately omits `welcome_message`, `cause_note`, `vault_group_name`, and `owner_key_name`.
@@ -47,9 +58,13 @@ pub struct PublicLinkStatusResponse {
     pub expires_at: DateTime<Utc>,
     /// Remaining usage slots (`None` when unlimited `max_uses == 0`).
     pub remaining_uses: Option<i32>,
-    /// Optional IPv4-only probe URL configured by the operator.
+    /// Whether this link accepts private/local network ranges (`RFC1918`, `CGNAT`, `ULA`).
+    pub allow_private_ips: bool,
+    /// Single-use session challenge minted for this link view (`None` when inactive).
+    pub probe_challenge: Option<String>,
+    /// Optional IPv4-only probe URL with `?challenge=...` appended when active.
     pub ipv4_probe_url: Option<String>,
-    /// Optional IPv6-only probe URL configured by the operator.
+    /// Optional IPv6-only probe URL with `?challenge=...` appended when active.
     pub ipv6_probe_url: Option<String>,
 }
 
@@ -78,7 +93,7 @@ pub struct SubmitPublicLinkResponse {
     pub detected_ipv6: Option<String>,
     /// Configured whitelist duration in days (`0` = infinite).
     pub whitelist_duration_days: i32,
-    /// Scheduled UTC expiration instant when the 05:00 cron removes this grant (`None` = infinite).
+    /// Scheduled UTC expiration instant when the cleanup cron removes this grant (`None` = infinite).
     pub whitelist_expires_at: Option<DateTime<Utc>>,
     /// Composed cause attached to the Vault record.
     pub applied_cause: String,
@@ -119,37 +134,65 @@ pub async fn serve_link_page(
 /// Handles CORS preflight for `GET /public/probe`.
 pub async fn probe_options(State(state): State<AppState>) -> Response {
     let mut resp = StatusCode::NO_CONTENT.into_response();
-    attach_probe_cors(&mut resp, &state.config.probe_allowed_origin);
+    attach_probe_cors(&mut resp, state.config.probe_allowed_origin.as_deref());
     resp
 }
 
 /// Public dual-stack IP probe endpoint returning the caller's normalized IPv4 `/32` or IPv6
-/// `/64` along with a short-lived HMAC-signed proof token.
+/// `/64` along with a short-lived, challenge-bound, link-bound HMAC-signed proof token.
 pub async fn probe_ip(
     State(state): State<AppState>,
     headers: HeaderMap,
     extensions: Extensions,
+    StrictQuery(query): StrictQuery<ProbeQuery>,
 ) -> Response {
-    let peer_ip = extract_peer_ip(&extensions);
-    let client_ip = resolve_client_ip(&headers, peer_ip, &state.config.trusted_proxies);
-
-    let result = build_probe_payload(&state, client_ip);
+    let result = execute_probe(&state, &headers, &extensions, query).await;
     let mut resp = match result {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(app_err) => app_err.into_response(),
     };
-    attach_probe_cors(&mut resp, &state.config.probe_allowed_origin);
+    attach_probe_cors(&mut resp, state.config.probe_allowed_origin.as_deref());
     resp
 }
 
-fn build_probe_payload(state: &AppState, client_ip: IpAddr) -> Result<serde_json::Value, AppError> {
+async fn execute_probe(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    query: ProbeQuery,
+) -> Result<serde_json::Value, AppError> {
+    let challenge_id = query
+        .challenge
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest("Missing required probe challenge query parameter".to_owned())
+        })?;
+
+    let peer_ip = extract_peer_ip(extensions)?;
+    let trusted = state.config.trusted_proxies.resolved_networks().await;
+    let client_ip = resolve_client_ip(headers, peer_ip, &trusted);
+
     let normalized = normalize_for_probe(client_ip)
         .map_err(|reason| AppError::BadRequest(reason.message().to_owned()))?;
+
+    let link_id = state
+        .probe_challenges
+        .claim_probe_slot(challenge_id, normalized.family)
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "Invalid, expired, or already-used probe challenge; please reload the link page"
+                    .to_owned(),
+            )
+        })?;
 
     let proof_token = sign_probe_token(
         &state.probe_secret,
         normalized.family,
         &normalized.vault_target,
+        link_id,
+        challenge_id,
         state.config.probe_token_ttl_secs,
     )
     .map_err(|msg| AppError::Internal(msg.to_owned()))?;
@@ -164,7 +207,16 @@ fn build_probe_payload(state: &AppState, client_ip: IpAddr) -> Result<serde_json
     }))
 }
 
-/// Returns public non-sensitive status information for a whitelist link token.
+fn append_probe_challenge(base_url: &str, challenge: &str) -> String {
+    if base_url.contains('?') {
+        format!("{base_url}&challenge={challenge}")
+    } else {
+        format!("{base_url}?challenge={challenge}")
+    }
+}
+
+/// Returns public non-sensitive status information for a whitelist link token and mints an
+/// ephemeral single-use probe challenge when active.
 ///
 /// # Errors
 ///
@@ -182,25 +234,46 @@ pub async fn get_public_link_status(
         Some(std::cmp::Ord::max(link.max_uses - link.used_count, 0))
     };
 
+    let active = status == "active";
+    let (probe_challenge, ipv4_probe_url, ipv6_probe_url) = if active {
+        let ttl = Duration::from_secs(std::cmp::Ord::max(state.config.probe_token_ttl_secs, 120));
+        let challenge = state.probe_challenges.mint(link.id, ttl);
+        let v4 = state
+            .config
+            .ipv4_probe_url
+            .as_deref()
+            .map(|u| append_probe_challenge(u, &challenge));
+        let v6 = state
+            .config
+            .ipv6_probe_url
+            .as_deref()
+            .map(|u| append_probe_challenge(u, &challenge));
+        (Some(challenge), v4, v6)
+    } else {
+        (None, None, None)
+    };
+
     Ok(Json(PublicLinkStatusResponse {
         status,
-        active: status == "active",
+        active,
         expires_at: link.expires_at,
         remaining_uses,
-        ipv4_probe_url: state.config.ipv4_probe_url.clone(),
-        ipv6_probe_url: state.config.ipv6_probe_url.clone(),
+        allow_private_ips: link.allow_private_ips,
+        probe_challenge,
+        ipv4_probe_url,
+        ipv6_probe_url,
     }))
 }
 
-/// Validates the visitor's name and detected IPv4 `/32` & IPv6 `/64` proof(s), consumes one
-/// usage atomically, pushes the IP(s) into `simply_ip_vault`, records the usage and scheduled
-/// Vault expiration grant(s), and reveals the link's `welcome_message`.
+/// Validates visitor name, verifies live owner `vault_group_permissions`, verifies challenge-bound
+/// dual-stack proof token(s), atomically consumes the probe challenge & link usage slot, pushes
+/// detected IPs into `simply_ip_vault`, and records usage + scheduled grant expiration + audit log.
 ///
 /// # Errors
 ///
-/// Returns `400` for invalid names/forged proofs or unusable/disallowed client IPs, `404` if
-/// unknown token, `410` if revoked/expired/exhausted, or `502`/`503` if `simply_ip_vault` fails
-/// before any IP succeeds.
+/// Returns `400` for invalid inputs, forged/replayed/spliced probe proofs, or disallowed IPs;
+/// `403` if the link's issuing API key no longer permits the target Vault group; `404` if unknown
+/// token; `410` if inactive/exhausted; or `502`/`503` on Vault or DB lock errors.
 pub async fn submit_public_link(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -219,18 +292,33 @@ pub async fn submit_public_link(
         )));
     }
 
-    let peer_ip = extract_peer_ip(&extensions);
-    let direct_ip = resolve_client_ip(&headers, peer_ip, &state.config.trusted_proxies);
+    let owner_key_name = ensure_link_owner_still_authorized(&state, &link).await?;
 
-    let (detected_v4, detected_v6) =
-        resolve_submission_ips(&state, link.allow_private_ips, direct_ip, &payload)?;
+    let peer_ip = extract_peer_ip(&extensions)?;
+    let trusted = state.config.trusted_proxies.resolved_networks().await;
+    let direct_ip = resolve_client_ip(&headers, peer_ip, &trusted);
+
+    let ResolvedSubmissionIps {
+        v4: detected_v4,
+        v6: detected_v6,
+        challenge_id: bound_challenge,
+    } = resolve_submission_ips(&state, &link, direct_ip, &payload)?;
+
     let group_id = link.vault_group_id.ok_or_else(|| {
         AppError::BadGateway(format!(
             "Whitelist link targets '{}' without a resolved Vault group ID",
             link.vault_group_name
         ))
     })?;
-    let owner_key_name = resolve_owner_key_name(&state, &link).await?;
+
+    if let Some(ref ch_id) = bound_challenge
+        && !state.probe_challenges.consume_for_submit(ch_id, link.id)
+    {
+        return Err(AppError::BadRequest(
+            "Probe proof token has already been used or expired; please reload the page".to_owned(),
+        ));
+    }
+
     let applied_cause = build_applied_cause(&visitor_name, &link.cause_note, &owner_key_name);
 
     // Atomically reserve one usage slot before calling Vault so concurrent submissions cannot
@@ -272,7 +360,7 @@ pub async fn submit_public_link(
             now,
         },
     )
-    .await;
+    .await?;
 
     Ok(Json(SubmitPublicLinkResponse {
         status: "whitelisted",
@@ -301,84 +389,104 @@ async fn record_usage_grants_and_audit(
     state: &AppState,
     link: &whitelist_link::Model,
     rec: &SubmissionRecord<'_>,
-) {
-    let usage_id = Uuid::new_v4();
-    let usage_row = link_usage::ActiveModel {
-        id: Set(usage_id),
-        link_id: Set(link.id),
-        visitor_name: Set(rec.visitor_name.to_owned()),
-        detected_ipv4: Set(rec.pushed_v4.map(str::to_owned)),
-        detected_ipv6_cidr: Set(rec.pushed_v6.map(str::to_owned)),
-        applied_cause: Set(rec.applied_cause.to_owned()),
-        client_ip: Set(rec.direct_ip.to_canonical().to_string()),
-        created_at: Set(rec.now),
-    };
-    if let Err(err) = usage_row.insert(&state.db).await {
-        tracing::error!(link_id = %link.id, error = %err, "Failed to persist link_usages row");
-    }
+) -> Result<(), AppError> {
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let tx_res: Result<(), sea_orm::DbErr> = async {
+            let txn = state
+                .db
+                .begin_with_options(TransactionOptions {
+                    sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                    ..Default::default()
+                })
+                .await?;
 
-    sync_scheduled_expirations(
-        state,
-        &link.vault_group_name,
-        rec.pushed_v4,
-        rec.pushed_v6,
-        rec.expires_at,
-    )
-    .await;
+            link_usage::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                link_id: Set(link.id),
+                visitor_name: Set(rec.visitor_name.to_owned()),
+                detected_ipv4: Set(rec.pushed_v4.map(str::to_owned)),
+                detected_ipv6_cidr: Set(rec.pushed_v6.map(str::to_owned)),
+                applied_cause: Set(rec.applied_cause.to_owned()),
+                client_ip: Set(rec.direct_ip.to_canonical().to_string()),
+                created_at: Set(rec.now),
+            }
+            .insert(&txn)
+            .await?;
 
-    let summary = format!(
-        "visitor='{}', v4={}, v6={}, group={}, duration_days={}",
-        rec.visitor_name,
-        rec.pushed_v4.unwrap_or("-"),
-        rec.pushed_v6.unwrap_or("-"),
-        link.vault_group_name,
-        link.whitelist_duration_days
-    );
-    if let Err(err) = create_audit_log(
-        &state.db,
-        AuditActor::public_visitor(&link.token_prefix),
-        rec.direct_ip,
-        "LINK_USED",
-        Some(format!(
-            "whitelist_link:{} ({})",
-            link.id, link.token_prefix
-        )),
-        Some(summary),
-    )
-    .await
-    {
-        tracing::error!(link_id = %link.id, error = %err, "Failed to persist LINK_USED audit log");
-    }
-}
+            for addr in [rec.pushed_v4, rec.pushed_v6].into_iter().flatten() {
+                sync_grant_expiration_with_conn(
+                    &txn,
+                    addr,
+                    link.vault_group_id,
+                    &link.vault_group_name,
+                    rec.expires_at,
+                )
+                .await?;
+            }
 
-async fn sync_scheduled_expirations(
-    state: &AppState,
-    vault_group_name: &str,
-    pushed_v4: Option<&str>,
-    pushed_v6: Option<&str>,
-    expires_at: Option<DateTime<Utc>>,
-) {
-    for addr in [pushed_v4, pushed_v6].into_iter().flatten() {
-        if let Err(err) = sync_grant_expiration(&state.db, addr, vault_group_name, expires_at).await
-        {
-            tracing::error!(
-                target = %addr,
-                group = %vault_group_name,
-                error = %err,
-                "Failed to synchronize scheduled whitelist expiration"
+            let summary = format!(
+                "visitor='{}', v4={}, v6={}, group={}, duration_days={}",
+                rec.visitor_name,
+                rec.pushed_v4.unwrap_or("-"),
+                rec.pushed_v6.unwrap_or("-"),
+                link.vault_group_name,
+                link.whitelist_duration_days
             );
+            create_audit_log(
+                &txn,
+                AuditActor::public_visitor(&link.token_prefix),
+                rec.direct_ip,
+                "LINK_USED",
+                Some(format!(
+                    "whitelist_link:{} ({})",
+                    link.id, link.token_prefix
+                )),
+                Some(summary),
+            )
+            .await?;
+
+            txn.commit().await
+        }
+        .await;
+
+        match tx_res {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_lock_error(&err) && attempt < SUBMIT_LOCK_RETRY_ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(
+                    50 * u64::try_from(attempt).unwrap_or(1),
+                ))
+                .await;
+            }
+            Err(err) => {
+                tracing::error!(
+                    link_id = %link.id,
+                    error = %err,
+                    "Failed persisting whitelist submission grants/usage after Vault push"
+                );
+                return Err(AppError::Database(err));
+            }
         }
     }
 }
 
+struct ResolvedSubmissionIps {
+    v4: Option<String>,
+    v6: Option<String>,
+    challenge_id: Option<String>,
+}
+
 fn resolve_submission_ips(
     state: &AppState,
-    allow_private_ips: bool,
+    link: &whitelist_link::Model,
     direct_ip: IpAddr,
     payload: &SubmitPublicLinkPayload,
-) -> Result<(Option<String>, Option<String>), AppError> {
+) -> Result<ResolvedSubmissionIps, AppError> {
     let mut v4_target: Option<String> = None;
     let mut v6_target: Option<String> = None;
+    let mut v4_challenge: Option<String> = None;
+    let mut v6_challenge: Option<String> = None;
     let mut last_policy_rejection: Option<&'static str> = None;
 
     if let Some(tok) = payload
@@ -391,16 +499,24 @@ fn resolve_submission_ips(
             &state.probe_secret,
             tok,
             IpFamily::V4,
+            link.id,
             state.config.probe_token_ttl_secs,
-            allow_private_ips,
+            link.allow_private_ips,
         ) {
-            Ok(target) => v4_target = Some(target),
+            Ok(verified) => {
+                v4_target = Some(verified.target);
+                v4_challenge = Some(verified.challenge_id);
+            }
             Err(ProbeTokenError::MalformedOrForged(msg)) => {
                 return Err(AppError::BadRequest(format!(
                     "Invalid IPv4 probe proof: {msg}"
                 )));
             }
-            Err(ProbeTokenError::RejectedPolicy(reason)) => {
+            Err(ProbeTokenError::RejectedPolicy {
+                challenge_id,
+                reason,
+            }) => {
+                v4_challenge = Some(challenge_id);
                 last_policy_rejection = Some(reason.message());
             }
         }
@@ -416,22 +532,40 @@ fn resolve_submission_ips(
             &state.probe_secret,
             tok,
             IpFamily::V6,
+            link.id,
             state.config.probe_token_ttl_secs,
-            allow_private_ips,
+            link.allow_private_ips,
         ) {
-            Ok(target) => v6_target = Some(target),
+            Ok(verified) => {
+                v6_target = Some(verified.target);
+                v6_challenge = Some(verified.challenge_id);
+            }
             Err(ProbeTokenError::MalformedOrForged(msg)) => {
                 return Err(AppError::BadRequest(format!(
                     "Invalid IPv6 probe proof: {msg}"
                 )));
             }
-            Err(ProbeTokenError::RejectedPolicy(reason)) => {
+            Err(ProbeTokenError::RejectedPolicy {
+                challenge_id,
+                reason,
+            }) => {
+                v6_challenge = Some(challenge_id);
                 last_policy_rejection = Some(reason.message());
             }
         }
     }
 
-    match normalize_for_whitelist(direct_ip, allow_private_ips) {
+    let bound_challenge = match (v4_challenge, v6_challenge) {
+        (Some(c4), Some(c6)) if c4 != c6 => {
+            return Err(AppError::BadRequest(
+                "IPv4 and IPv6 probe proofs belong to different probe sessions".to_owned(),
+            ));
+        }
+        (Some(c), _) | (_, Some(c)) => Some(c),
+        (None, None) => None,
+    };
+
+    match normalize_for_whitelist(direct_ip, link.allow_private_ips) {
         Ok(norm) => match norm.family {
             IpFamily::V4 if v4_target.is_none() => v4_target = Some(norm.vault_target),
             IpFamily::V6 if v6_target.is_none() => v6_target = Some(norm.vault_target),
@@ -450,19 +584,49 @@ fn resolve_submission_ips(
         return Err(AppError::BadRequest(msg.to_owned()));
     }
 
-    Ok((v4_target, v6_target))
+    Ok(ResolvedSubmissionIps {
+        v4: v4_target,
+        v6: v6_target,
+        challenge_id: bound_challenge,
+    })
 }
 
-async fn resolve_owner_key_name(
+async fn ensure_link_owner_still_authorized(
     state: &AppState,
     link: &whitelist_link::Model,
 ) -> Result<String, AppError> {
-    if let Some(owner_id) = link.owner_key_id
-        && let Some(key) = api_key::Entity::find_by_id(owner_id).one(&state.db).await?
-    {
-        return Ok(key.name);
+    let Some(owner_id) = link.owner_key_id else {
+        return Ok(link.owner_key_name.clone());
+    };
+    let owner = api_key::Entity::find_by_id(owner_id)
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| {
+            AppError::Forbidden("This whitelist link's owning API key no longer exists".to_owned())
+        })?;
+
+    let effective_is_master = state.master_pin.is_master(owner.id) && owner.is_master;
+    if !effective_is_master {
+        let mut cond = Condition::any()
+            .add(vault_group_permission::Column::VaultGroupName.eq(&link.vault_group_name));
+        if let Some(gid) = link.vault_group_id {
+            cond = cond.add(vault_group_permission::Column::VaultGroupId.eq(gid));
+        }
+        let has_perm = vault_group_permission::Entity::find()
+            .filter(vault_group_permission::Column::ApiKeyId.eq(owner.id))
+            .filter(cond)
+            .one(&state.db)
+            .await?
+            .is_some();
+        if !has_perm {
+            return Err(AppError::Forbidden(
+                "This whitelist link's issuing API key no longer has permission for the target Vault group"
+                    .to_owned(),
+            ));
+        }
     }
-    Ok(link.owner_key_name.clone())
+
+    Ok(owner.name)
 }
 
 fn build_applied_cause(visitor_name: &str, cause_note: &str, owner_key_name: &str) -> String {
@@ -479,6 +643,13 @@ async fn claim_usage_slot(
     link_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<bool, AppError> {
+    let txn = state
+        .db
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await?;
     let res = whitelist_link::Entity::update_many()
         .col_expr(
             whitelist_link::Column::UsedCount,
@@ -496,12 +667,27 @@ async fn claim_usage_slot(
                         .lt(Expr::col(whitelist_link::Column::MaxUses)),
                 ),
         )
-        .exec(&state.db)
+        .exec(&txn)
         .await?;
+    txn.commit().await?;
     Ok(res.rows_affected > 0)
 }
 
 async fn release_usage_slot(state: &AppState, link_id: Uuid) {
+    let txn = match state
+        .db
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(t) => t,
+        Err(err) => {
+            tracing::error!(link_id = %link_id, error = %err, "Failed starting tx to release usage slot");
+            return;
+        }
+    };
     let res = whitelist_link::Entity::update_many()
         .col_expr(
             whitelist_link::Column::UsedCount,
@@ -509,10 +695,17 @@ async fn release_usage_slot(state: &AppState, link_id: Uuid) {
         )
         .filter(whitelist_link::Column::Id.eq(link_id))
         .filter(whitelist_link::Column::UsedCount.gt(0))
-        .exec(&state.db)
+        .exec(&txn)
         .await;
-    if let Err(err) = res {
-        tracing::error!(link_id = %link_id, error = %err, "Failed to compensate usage slot after Vault failure");
+    match res {
+        Ok(_) => {
+            if let Err(err) = txn.commit().await {
+                tracing::error!(link_id = %link_id, error = %err, "Failed committing usage slot release");
+            }
+        }
+        Err(err) => {
+            tracing::error!(link_id = %link_id, error = %err, "Failed compensating usage slot after Vault failure");
+        }
     }
 }
 
@@ -595,18 +788,21 @@ fn is_plausible_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn attach_probe_cors(resp: &mut Response, allowed_origin: &str) {
+fn attach_probe_cors(resp: &mut Response, allowed_origin: Option<&str>) {
     let headers = resp.headers_mut();
-    if let Ok(origin) = HeaderValue::from_str(allowed_origin) {
+    if let Some(origin_str) = allowed_origin
+        && let Ok(origin) = HeaderValue::from_str(origin_str)
+    {
         headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, OPTIONS"),
+        );
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Content-Type"),
+        );
+        headers.insert(VARY, HeaderValue::from_static("Origin"));
     }
-    headers.insert(
-        ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, OPTIONS"),
-    );
-    headers.insert(
-        ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type"),
-    );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }

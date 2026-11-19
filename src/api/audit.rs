@@ -7,8 +7,8 @@ use axum::Json;
 use axum::extract::State;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DbErr,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -82,7 +82,10 @@ pub async fn create_audit_log<C: ConnectionTrait>(
 }
 
 /// Query filters accepted by `GET /api/audit-logs`.
-#[derive(Debug, Deserialize)]
+///
+/// Mirrors the standardized ecosystem filter set (`action`, `client_ip`, `api_key`, `since`,
+/// `until`) plus a general `search` substring filter and optional legacy `api_key_id`.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditLogsQuery {
     /// Maximum number of entries to return (1..=500, default 100).
@@ -93,6 +96,26 @@ pub struct AuditLogsQuery {
     pub action: Option<String>,
     /// Filter by acting API key UUID.
     pub api_key_id: Option<Uuid>,
+    /// Filter by acting key name, key/token prefix substring, or UUID.
+    pub api_key: Option<String>,
+    /// Filter by client IP substring.
+    pub client_ip: Option<String>,
+    /// Filter by start timestamp (inclusive, RFC 3339).
+    pub since: Option<String>,
+    /// Filter by end timestamp (inclusive, RFC 3339).
+    pub until: Option<String>,
+    /// Free-text substring search across action, actor, client IP, target resource, and details.
+    pub search: Option<String>,
+}
+
+fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn parse_rfc3339_utc(param: &str, raw: &str) -> Result<DateTime<Utc>, AppError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|_| AppError::BadRequest(format!("Malformed '{param}' RFC 3339 timestamp")))
 }
 
 /// Serialized audit log entry.
@@ -143,16 +166,41 @@ pub async fn list_audit_logs(
     let offset = query.offset.unwrap_or(0);
 
     let mut select = audit_log::Entity::find();
-    if let Some(action) = query
-        .action
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(action) = non_empty_trimmed(query.action.as_deref()) {
         select = select.filter(audit_log::Column::Action.eq(action));
     }
     if let Some(key_id) = query.api_key_id {
         select = select.filter(audit_log::Column::ApiKeyId.eq(key_id));
+    }
+    if let Some(client_ip) = non_empty_trimmed(query.client_ip.as_deref()) {
+        select = select.filter(audit_log::Column::ClientIp.contains(client_ip));
+    }
+    if let Some(key_filter) = non_empty_trimmed(query.api_key.as_deref()) {
+        let mut cond = Condition::any()
+            .add(audit_log::Column::ApiKeyName.contains(key_filter))
+            .add(audit_log::Column::ApiKeyPrefix.contains(key_filter));
+        if let Ok(uuid) = Uuid::parse_str(key_filter) {
+            cond = cond.add(audit_log::Column::ApiKeyId.eq(uuid));
+        }
+        select = select.filter(cond);
+    }
+    if let Some(since_raw) = non_empty_trimmed(query.since.as_deref()) {
+        let since_dt = parse_rfc3339_utc("since", since_raw)?;
+        select = select.filter(audit_log::Column::Timestamp.gte(since_dt));
+    }
+    if let Some(until_raw) = non_empty_trimmed(query.until.as_deref()) {
+        let until_dt = parse_rfc3339_utc("until", until_raw)?;
+        select = select.filter(audit_log::Column::Timestamp.lte(until_dt));
+    }
+    if let Some(search) = non_empty_trimmed(query.search.as_deref()) {
+        let cond = Condition::any()
+            .add(audit_log::Column::Action.contains(search))
+            .add(audit_log::Column::ApiKeyName.contains(search))
+            .add(audit_log::Column::ApiKeyPrefix.contains(search))
+            .add(audit_log::Column::ClientIp.contains(search))
+            .add(audit_log::Column::TargetResource.contains(search))
+            .add(audit_log::Column::Details.contains(search));
+        select = select.filter(cond);
     }
 
     let total = select.clone().count(&state.db).await?;
@@ -179,4 +227,32 @@ pub async fn list_audit_logs(
         .collect();
 
     Ok(Json(AuditLogsResponse { logs, total }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_empty_trimmed_ignores_whitespace_only() {
+        assert_eq!(non_empty_trimmed(None), None);
+        assert_eq!(non_empty_trimmed(Some("")), None);
+        assert_eq!(non_empty_trimmed(Some("   \t\n ")), None);
+        assert_eq!(
+            non_empty_trimmed(Some("  KEY_CREATE  ")),
+            Some("KEY_CREATE")
+        );
+    }
+
+    #[test]
+    fn parse_rfc3339_utc_accepts_valid_and_rejects_malformed() {
+        let parsed = parse_rfc3339_utc("since", "2026-11-15T12:30:00Z").expect("valid RFC 3339");
+        assert_eq!(parsed.to_rfc3339(), "2026-11-15T12:30:00+00:00");
+
+        let with_offset =
+            parse_rfc3339_utc("until", "2026-11-15T14:30:00+02:00").expect("valid offset");
+        assert_eq!(with_offset, parsed);
+
+        assert!(parse_rfc3339_utc("since", "not-a-timestamp").is_err());
+    }
 }

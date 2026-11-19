@@ -78,6 +78,49 @@ pub fn sanitize_multiline(raw: &str, field: &str, max_chars: usize) -> Result<St
     Ok(trimmed.to_owned())
 }
 
+/// Finds `group_name` inside `groups` and verifies its `group_type` is strictly `"whitelist"`.
+///
+/// # Errors
+///
+/// Returns `400 BadRequest` if the group does not exist or has any type other than `"whitelist"`
+/// (such as `"banlist"`).
+pub fn require_whitelist_group(
+    groups: &[VaultGroup],
+    group_name: &str,
+) -> Result<VaultGroup, AppError> {
+    let group = groups
+        .iter()
+        .find(|g| g.name == group_name)
+        .ok_or_else(|| {
+            AppError::BadRequest(format!(
+                "Vault group '{group_name}' does not exist in simply_ip_vault"
+            ))
+        })?;
+
+    if !group.group_type.eq_ignore_ascii_case("whitelist") {
+        return Err(AppError::BadRequest(format!(
+            "Vault group '{}' has type '{}'; only 'whitelist' groups may be targeted",
+            group.name, group.group_type
+        )));
+    }
+
+    Ok(group.clone())
+}
+
+/// Fetches all Vault groups and resolves `group_name`, asserting it exists and is of type
+/// `"whitelist"`.
+///
+/// # Errors
+///
+/// Returns `400 BadRequest` if unknown/non-whitelist or `502`/`503` on Vault communication errors.
+pub async fn resolve_whitelist_group(
+    vault_client: &VaultClient,
+    group_name: &str,
+) -> Result<VaultGroup, AppError> {
+    let groups = vault_client.list_all_groups().await?;
+    require_whitelist_group(&groups, group_name)
+}
+
 /// Validates that `group_name` exists in `simply_ip_vault`, is strictly of type `"whitelist"`, and
 /// (for non-Master keys) is explicitly granted to `caller` via `vault_group_permissions`.
 ///
@@ -105,22 +148,5 @@ pub async fn ensure_can_target_group(
         }
     }
 
-    let groups = vault_client.list_all_groups().await?;
-    let group = groups
-        .into_iter()
-        .find(|g| g.name == group_name)
-        .ok_or_else(|| {
-            AppError::BadRequest(format!(
-                "Vault group '{group_name}' does not exist in simply_ip_vault"
-            ))
-        })?;
-
-    if !group.group_type.eq_ignore_ascii_case("whitelist") {
-        return Err(AppError::BadRequest(format!(
-            "Vault group '{}' has type '{}'; only 'whitelist' groups can be targeted",
-            group.name, group.group_type
-        )));
-    }
-
-    Ok(group)
+    resolve_whitelist_group(vault_client, group_name).await
 }

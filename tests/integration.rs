@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use simply_white_list::config::Config;
+use simply_white_list::config::{Config, TrustedProxies};
 use simply_white_list::crypto::sign_canonical_v1;
 use simply_white_list::entities::{api_key, link_usage, whitelist_grant};
 use simply_white_list::{create_app, setup_state};
@@ -35,7 +35,10 @@ struct RecordedWhitePush {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct RecordedVaultDelete {
     target_address: String,
-    group_name: String,
+    #[serde(default)]
+    group_id: Option<Uuid>,
+    #[serde(default)]
+    group_name: Option<String>,
     hard: bool,
 }
 
@@ -141,8 +144,21 @@ async fn mock_vault_delete_ip(
             Json(json!({ "error": "simulated delete failure" })),
         );
     }
+    if payload.group_id.is_some() && payload.group_name.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Provide either group_id or group_name, not both" })),
+        );
+    }
     let groups = st.groups.lock().await;
-    let group_exists = groups.iter().any(|g| g["name"] == payload.group_name);
+    let group_exists = if let Some(gid) = payload.group_id {
+        let gid_str = gid.to_string();
+        groups.iter().any(|g| g["id"] == gid_str)
+    } else if let Some(ref gname) = payload.group_name {
+        groups.iter().any(|g| g["name"] == *gname)
+    } else {
+        false
+    };
     drop(groups);
     if !group_exists {
         return (
@@ -204,7 +220,9 @@ impl TestHarness {
             port: app_addr.port(),
             database_url: db_url,
             max_body_bytes: 1024 * 1024,
-            encryption_key_raw: Some("integration-test-encryption-key-secret".to_owned()),
+            encryption_key_raw: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            ),
             vault_base_url: Some(format!("http://{vault_addr}")),
             vault_api_key: Some("vault_key_123".to_owned()),
             vault_signing_secret: Some("vault_secret_abc".to_owned()),
@@ -212,7 +230,7 @@ impl TestHarness {
             vault_delete_hard: false,
             ipv4_probe_url: probe_url.clone(),
             ipv6_probe_url: probe_url,
-            probe_allowed_origin: "*".to_owned(),
+            probe_allowed_origin: None,
             probe_token_ttl_secs: 120,
             probe_signing_secret: None,
             default_link_ttl_hours: 24,
@@ -223,11 +241,14 @@ impl TestHarness {
             max_whitelist_duration_days: 0,
             whitelist_cleanup_hour: 5,
             whitelist_cleanup_minute: 0,
+            audit_log_retention_days: 365,
             master_bypass_link_limits: false,
-            trusted_proxies: vec!["127.0.0.0/8".parse().expect("cidr")],
+            trusted_proxies: TrustedProxies::parse_list("127.0.0.0/8").expect("cidr"),
             bootstrap_subnet: None,
             initial_master_key: None,
             initial_master_signing_secret: None,
+            public_rate_limit_per_minute: 500,
+            api_rate_limit_per_minute: 500,
             static_dir: std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/static")),
         };
 
@@ -276,8 +297,14 @@ impl TestHarness {
                 break next;
             }
         };
-        let sig = sign_canonical_v1(secret, method.as_str(), sign_path, ts, raw_body.as_bytes())
-            .expect("sign");
+        let sig = sign_canonical_v1(
+            secret,
+            method.as_str(),
+            sign_path,
+            &ts.to_string(),
+            raw_body.as_bytes(),
+        )
+        .expect("sign");
 
         let mut req = self
             .http
@@ -372,8 +399,14 @@ async fn auth_replay_clock_skew_bound_ips_and_master_pin() {
 
     // Expired timestamp -> 401
     let stale_ts = Utc::now().timestamp() - 400;
-    let stale_sig =
-        sign_canonical_v1(&h.master_secret, "GET", "/api/auth/me", stale_ts, b"").expect("sign");
+    let stale_sig = sign_canonical_v1(
+        &h.master_secret,
+        "GET",
+        "/api/auth/me",
+        &stale_ts.to_string(),
+        b"",
+    )
+    .expect("sign");
     let resp = h
         .http
         .get(format!("{}/api/auth/me", h.base_url))
@@ -387,7 +420,14 @@ async fn auth_replay_clock_skew_bound_ips_and_master_pin() {
 
     // Replay same (api_key, ts, sig) -> 200 then 401
     let ts = Utc::now().timestamp();
-    let sig = sign_canonical_v1(&h.master_secret, "GET", "/api/auth/me", ts, b"").expect("sign");
+    let sig = sign_canonical_v1(
+        &h.master_secret,
+        "GET",
+        "/api/auth/me",
+        &ts.to_string(),
+        b"",
+    )
+    .expect("sign");
     for expected in [StatusCode::OK, StatusCode::UNAUTHORIZED] {
         let r = h
             .http
@@ -409,7 +449,7 @@ async fn auth_replay_clock_skew_bound_ips_and_master_pin() {
             &h.master_secret,
             Method::PATCH,
             &format!("/api/keys/{d_id}"),
-            Some(json!({ "bound_ips": "198.51.100.0/24" })),
+            Some(json!({ "bound_ips": "151.101.1.0/24" })),
             None,
         )
         .await;
@@ -614,30 +654,52 @@ async fn public_link_dual_stack_probe_welcome_timing_and_cause() {
         .await
         .expect("json");
     assert_eq!(status_val["active"], true);
+    assert_eq!(status_val["allow_private_ips"], false);
     assert!(status_val.get("welcome_message").is_none());
+    let v6_probe_url = status_val["ipv6_probe_url"]
+        .as_str()
+        .expect("ipv6_probe_url with challenge")
+        .to_owned();
 
     let (priv_st, _) = h
         .submit_public(&pub_token, "192.168.10.25", "LanVisitor", None)
         .await;
     assert_eq!(priv_st, StatusCode::BAD_REQUEST);
 
-    let v6_probe: Value = h
+    let v6_probe_resp = h
         .http
-        .get(format!("{}/public/probe", h.base_url))
-        .header("X-Forwarded-For", "2001:db8:abcd:12::cafe")
+        .get(&v6_probe_url)
+        .header("X-Forwarded-For", "2606:4700:4700:12::cafe")
         .send()
         .await
-        .expect("probe")
-        .json()
-        .await
-        .expect("probe json");
-    assert_eq!(v6_probe["normalized_ip"], "2001:db8:abcd:12::/64");
+        .expect("probe");
+    assert_eq!(v6_probe_resp.status(), StatusCode::OK);
+    // Unset PROBE_ALLOWED_ORIGIN must NOT emit Access-Control-Allow-Origin: *
+    assert!(
+        v6_probe_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+    let v6_probe: Value = v6_probe_resp.json().await.expect("probe json");
+    assert_eq!(v6_probe["normalized_ip"], "2606:4700:4700:12::/64");
     let v6_proof = v6_probe["proof_token"].as_str().expect("proof").to_owned();
+
+    // Second /public/probe call reusing the same challenge for V6 must fail (single-use slot)
+    let replay_probe_st = h
+        .http
+        .get(&v6_probe_url)
+        .header("X-Forwarded-For", "2606:4700:4700:12::beef")
+        .send()
+        .await
+        .expect("replay probe")
+        .status();
+    assert_eq!(replay_probe_st, StatusCode::BAD_REQUEST);
 
     let (tamper_st, _) = h
         .submit_public(
             &pub_token,
-            "203.0.113.55",
+            "93.184.216.55",
             "Alice",
             Some(&format!("{v6_proof}tampered")),
         )
@@ -645,11 +707,11 @@ async fn public_link_dual_stack_probe_welcome_timing_and_cause() {
     assert_eq!(tamper_st, StatusCode::BAD_REQUEST);
 
     let (ok_st, ok_resp) = h
-        .submit_public(&pub_token, "203.0.113.55", "Alice Dupont", Some(&v6_proof))
+        .submit_public(&pub_token, "93.184.216.55", "Alice Dupont", Some(&v6_proof))
         .await;
     assert_eq!(ok_st, StatusCode::OK);
-    assert_eq!(ok_resp["detected_ipv4"], "203.0.113.55/32");
-    assert_eq!(ok_resp["detected_ipv6"], "2001:db8:abcd:12::/64");
+    assert_eq!(ok_resp["detected_ipv4"], "93.184.216.55/32");
+    assert_eq!(ok_resp["detected_ipv6"], "2606:4700:4700:12::/64");
     assert_eq!(
         ok_resp["applied_cause"],
         "Alice Dupont | Remote SSH | key: Helpdesk"
@@ -658,10 +720,16 @@ async fn public_link_dual_stack_probe_welcome_timing_and_cause() {
     assert_eq!(ok_resp["whitelist_duration_days"], 1);
     assert!(ok_resp["whitelist_expires_at"].is_string());
 
+    // Replaying the same v6_proof on a subsequent submission for this multi-use link must fail
+    let (proof_replay_st, _) = h
+        .submit_public(&pub_token, "93.184.216.56", "BobReplay", Some(&v6_proof))
+        .await;
+    assert_eq!(proof_replay_st, StatusCode::BAD_REQUEST);
+
     let pushes = h.vault.pushes.lock().await;
     assert_eq!(pushes.len(), 2);
-    assert_eq!(pushes[0].target_address, "203.0.113.55/32");
-    assert_eq!(pushes[1].target_address, "2001:db8:abcd:12::/64");
+    assert_eq!(pushes[0].target_address, "93.184.216.55/32");
+    assert_eq!(pushes[1].target_address, "2606:4700:4700:12::/64");
 }
 
 #[tokio::test]
@@ -720,7 +788,7 @@ async fn atomic_single_use_race_and_vault_failure_rollback() {
     let fail_resp = h
         .http
         .post(format!("{}/public/links/{token}/submit", h.base_url))
-        .header("X-Forwarded-For", "198.51.100.77")
+        .header("X-Forwarded-For", "151.101.1.77")
         .json(&json!({ "visitor_name": "RetryUser" }))
         .send()
         .await
@@ -736,7 +804,7 @@ async fn atomic_single_use_race_and_vault_failure_rollback() {
         handles.push(tokio::spawn(async move {
             client
                 .post(url)
-                .header("X-Forwarded-For", format!("198.51.100.{}", 10 + idx))
+                .header("X-Forwarded-For", format!("151.101.1.{}", 10 + idx))
                 .json(&json!({ "visitor_name": format!("Racer{idx}") }))
                 .send()
                 .await
@@ -779,7 +847,7 @@ async fn cleanup_sweep_stores_only_finite_and_handles_infinite_upgrade() {
         )
         .await;
 
-    for (ip, name) in [("203.0.113.10", "UserA"), ("203.0.113.20", "UserB")] {
+    for (ip, name) in [("93.184.216.10", "UserA"), ("93.184.216.20", "UserB")] {
         let (st, _) = h.submit_public(&finite_tok, ip, name, None).await;
         assert_eq!(st, StatusCode::OK);
     }
@@ -799,7 +867,7 @@ async fn cleanup_sweep_stores_only_finite_and_handles_infinite_upgrade() {
     assert_eq!(count_pending_grants(&h).await, 2);
 
     // Infinite submission on a fresh IP writes ZERO rows into whitelist_grants, and infinite
-    // renewal on 203.0.113.20 REMOVES its pending deletion row cleanly.
+    // renewal on 93.184.216.20 REMOVES its pending deletion row cleanly.
     let (_, inf_tok) = h
         .create_link(
             &h.master_key,
@@ -813,18 +881,18 @@ async fn cleanup_sweep_stores_only_finite_and_handles_infinite_upgrade() {
         )
         .await;
     let (st, _) = h
-        .submit_public(&inf_tok, "203.0.113.30", "UserCInfinite", None)
+        .submit_public(&inf_tok, "93.184.216.30", "UserCInfinite", None)
         .await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = h
-        .submit_public(&inf_tok, "203.0.113.20", "UserBUpgraded", None)
+        .submit_public(&inf_tok, "93.184.216.20", "UserBUpgraded", None)
         .await;
     assert_eq!(st, StatusCode::OK);
 
     assert_eq!(
         count_pending_grants(&h).await,
         1,
-        "only 203.0.113.10/32 should remain scheduled for deletion"
+        "only 93.184.216.10/32 should remain scheduled for deletion"
     );
     assert_eq!(backdate_finite_grants(&h.state.db).await, 1);
 
@@ -837,7 +905,7 @@ async fn cleanup_sweep_stores_only_finite_and_handles_infinite_upgrade() {
     assert_eq!(h.vault.deletes.lock().await.len(), 1);
     assert_eq!(
         h.vault.deletes.lock().await[0].target_address,
-        "203.0.113.10/32"
+        "93.184.216.10/32"
     );
 }
 
@@ -856,7 +924,7 @@ async fn cleanup_sweep_retries_transient_failures_and_supports_manual_revoke() {
             }),
         )
         .await;
-    let (st, _) = h.submit_public(&tok, "203.0.113.10", "UserA", None).await;
+    let (st, _) = h.submit_public(&tok, "93.184.216.10", "UserA", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(backdate_finite_grants(&h.state.db).await, 1);
 
@@ -875,7 +943,7 @@ async fn cleanup_sweep_retries_transient_failures_and_supports_manual_revoke() {
     assert_eq!(count_pending_grants(&h).await, 0);
 
     let (st, _) = h
-        .submit_public(&tok, "203.0.113.40", "ManualUser", None)
+        .submit_public(&tok, "93.184.216.40", "ManualUser", None)
         .await;
     assert_eq!(st, StatusCode::OK);
 
@@ -937,7 +1005,7 @@ async fn daughter_cannot_escalate_to_master_endpoints_or_inspect_grants() {
             }),
         )
         .await;
-    let (st, _) = h.submit_public(&lm_tok, "203.0.113.5", "Vic", None).await;
+    let (st, _) = h.submit_public(&lm_tok, "93.184.216.5", "Vic", None).await;
     assert_eq!(st, StatusCode::OK);
     let (_, grants_resp) = h
         .signed_json(
@@ -1217,7 +1285,7 @@ async fn key_rotation_and_deleted_key_immediately_reject_old_credentials() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     let (st, sub_resp) = h
-        .submit_public(&link_tok, "203.0.113.71", "Guest", None)
+        .submit_public(&link_tok, "93.184.216.71", "Guest", None)
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(sub_resp["applied_cause"], "Guest | key: SuccessorKey");
@@ -1256,7 +1324,7 @@ async fn resilience_when_vault_group_is_deleted_or_replaced_with_banlist() {
         .await;
 
     let (st, _) = h
-        .submit_public(&used_tok, "203.0.113.90", "EarlyUser", None)
+        .submit_public(&used_tok, "93.184.216.90", "EarlyUser", None)
         .await;
     assert_eq!(st, StatusCode::OK);
 
@@ -1324,7 +1392,7 @@ async fn assert_deleted_group_submit_and_cleanup(
     unused_tok: &str,
 ) {
     let (st, _) = h
-        .submit_public(unused_tok, "203.0.113.91", "LateUser", None)
+        .submit_public(unused_tok, "93.184.216.91", "LateUser", None)
         .await;
     assert_eq!(st, StatusCode::BAD_GATEWAY);
 
@@ -1382,7 +1450,7 @@ async fn resilience_when_vault_access_key_is_revoked_and_later_restored() {
 
     // One visitor succeeds while Vault credentials work
     let (st, _) = h
-        .submit_public(&ok_tok, "203.0.113.100", "FirstGuest", None)
+        .submit_public(&ok_tok, "93.184.216.100", "FirstGuest", None)
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(backdate_finite_grants(&h.state.db).await, 1);
@@ -1409,7 +1477,7 @@ async fn resilience_when_vault_access_key_is_revoked_and_later_restored() {
 
     // Visitor submission fails cleanly (502) and rolls back used_count back to 1
     let (st, _) = h
-        .submit_public(&ok_tok, "203.0.113.101", "BlockedGuest", None)
+        .submit_public(&ok_tok, "93.184.216.101", "BlockedGuest", None)
         .await;
     assert_eq!(st, StatusCode::BAD_GATEWAY);
     let (st, detail) = h
@@ -1475,7 +1543,7 @@ async fn resilience_when_vault_access_key_is_revoked_and_later_restored() {
     );
 
     let (st, _) = h
-        .submit_public(&ok_tok, "203.0.113.101", "RecoveredGuest", None)
+        .submit_public(&ok_tok, "93.184.216.101", "RecoveredGuest", None)
         .await;
     assert_eq!(st, StatusCode::OK);
 }
@@ -1512,4 +1580,521 @@ async fn backdate_finite_grants(db: &sea_orm::DatabaseConnection) -> usize {
         am.update(db).await.expect("update expiry");
     }
     count
+}
+
+async fn query_audit_master(h: &TestHarness, query: &str) -> (StatusCode, Value) {
+    h.signed_json(
+        &h.master_key,
+        &h.master_secret,
+        Method::GET,
+        query,
+        None,
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn audit_logs_supports_ecosystem_filters_and_rejects_bad_params() {
+    let h = TestHarness::spawn(false).await;
+    let (d1_id, d1_key, d1_sec) = h.create_daughter("AuditActorAlpha", &["vpn_users"]).await;
+    let (_d2_id, _d2_key, _d2_sec) = h.create_daughter("AuditActorBeta", &["vpn_users"]).await;
+
+    let (_, link_tok) = h
+        .create_link(
+            &d1_key,
+            &d1_sec,
+            json!({
+                "group_name": "vpn_users",
+                "welcome_message": "ok",
+                "whitelist_duration_days": 1
+            }),
+        )
+        .await;
+
+    let (st, _) = h
+        .submit_public(&link_tok, "93.184.216.55", "UniqueAuditVisitor77", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, by_ip) = query_audit_master(&h, "/api/audit-logs?client_ip=93.184.216.55").await;
+    assert_eq!(st, StatusCode::OK);
+    let ip_logs = by_ip["logs"].as_array().unwrap();
+    assert_eq!(ip_logs.len(), 1);
+    assert_eq!(ip_logs[0]["action"], "LINK_USED");
+
+    let (st, by_search) =
+        query_audit_master(&h, "/api/audit-logs?search=UniqueAuditVisitor77").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(by_search["total"], 1);
+
+    let d1_prefix = &d1_key[..8];
+    for q in [
+        "/api/audit-logs?api_key=AuditActorAlpha".to_owned(),
+        format!("/api/audit-logs?api_key={d1_prefix}"),
+        format!("/api/audit-logs?api_key={d1_id}"),
+    ] {
+        let (st, res) = query_audit_master(&h, &q).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(res["total"].as_u64().unwrap() >= 1);
+    }
+
+    let since = (Utc::now() - Duration::minutes(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        .replace(':', "%3A");
+    let until = (Utc::now() + Duration::minutes(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        .replace(':', "%3A");
+    let (st, ranged) = query_audit_master(
+        &h,
+        &format!("/api/audit-logs?action=KEY_CREATE&since={since}&until={until}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ranged["total"], 2);
+
+    let (st, _) = query_audit_master(&h, "/api/audit-logs?since=not-a-timestamp").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = query_audit_master(&h, "/api/audit-logs?unknown_filter=1").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = h
+        .signed_json(
+            &d1_key,
+            &d1_sec,
+            Method::GET,
+            "/api/audit-logs?search=UniqueAuditVisitor77",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn master_key_name_is_immutable_while_bound_ips_remains_editable() {
+    let h = TestHarness::spawn(false).await;
+    let (st, me) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::GET,
+            "/api/auth/me",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let master_id = me["id"].as_str().unwrap();
+
+    let (st, _) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::PATCH,
+            &format!("/api/keys/{master_id}"),
+            Some(json!({ "name": "RenamedMaster" })),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::POST,
+            &format!("/api/keys/{master_id}/rotate"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::POST,
+            &format!("/api/keys/{master_id}/rotate-secret"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::DELETE,
+            &format!("/api/keys/{master_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, updated) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::PUT,
+            &format!("/api/keys/{master_id}"),
+            Some(json!({ "bound_ips": "127.0.0.0/8, 10.0.0.0/8" })),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated["bound_ips"], "127.0.0.0/8, 10.0.0.0/8");
+
+    let (st, cleared) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::PATCH,
+            &format!("/api/keys/{master_id}"),
+            Some(json!({ "bound_ips": null })),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cleared["bound_ips"].is_null());
+}
+
+#[tokio::test]
+async fn readiness_hides_vault_state_and_requires_master_pin() {
+    let h = TestHarness::spawn(false).await;
+    let resp = h
+        .http
+        .get(format!("{}/ready", h.base_url))
+        .send()
+        .await
+        .expect("ready");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(body["status"], "ready");
+    assert!(
+        body.get("vault_configured").is_none(),
+        "/ready must not expose vault_configured topology"
+    );
+
+    let mut unpinned_state = h.state.clone();
+    unpinned_state.master_pin = simply_white_list::master::MasterPin::empty();
+    let app = create_app(unpinned_state).into_make_service_with_connect_info::<SocketAddr>();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let unready = h
+        .http
+        .get(format!("http://{addr}/readyz"))
+        .send()
+        .await
+        .expect("readyz");
+    assert_eq!(unready.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn probe_splicing_and_explicit_cors() {
+    let h = TestHarness::spawn(true).await;
+    let (_d_id, d_key, d_sec) = h.create_daughter("ProbeSplice", &["vpn_users"]).await;
+
+    let (_, link_a) = h
+        .create_link(
+            &d_key,
+            &d_sec,
+            json!({ "group_name": "vpn_users", "welcome_message": "A", "max_uses": 2 }),
+        )
+        .await;
+    let (_, link_b) = h
+        .create_link(
+            &d_key,
+            &d_sec,
+            json!({ "group_name": "vpn_users", "welcome_message": "B", "max_uses": 2 }),
+        )
+        .await;
+
+    let st_a: Value = h
+        .http
+        .get(format!("{}/public/links/{link_a}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let st_b: Value = h
+        .http
+        .get(format!("{}/public/links/{link_b}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let p4_a: Value = h
+        .http
+        .get(st_a["ipv4_probe_url"].as_str().unwrap())
+        .header("X-Forwarded-For", "93.184.216.10")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let p6_b: Value = h
+        .http
+        .get(st_b["ipv6_probe_url"].as_str().unwrap())
+        .header("X-Forwarded-For", "2606:4700:4700:12::10")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Cross-link splicing (using link B's v6_proof_token on link A) must fail with 400
+    let splice_resp = h
+        .http
+        .post(format!("{}/public/links/{link_a}/submit", h.base_url))
+        .header("X-Forwarded-For", "93.184.216.10")
+        .json(&json!({
+            "visitor_name": "Splicer",
+            "v4_proof_token": p4_a["proof_token"],
+            "v6_proof_token": p6_b["proof_token"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(splice_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn explicit_probe_allowed_origin_emits_cors() {
+    let h = TestHarness::spawn(true).await;
+    let (_, _, _) = h.create_daughter("CorsTester", &["vpn_users"]).await;
+    let (_, link_a) = h
+        .create_link(
+            &h.master_key,
+            &h.master_secret,
+            json!({ "group_name": "vpn_users", "welcome_message": "CORS", "max_uses": 1 }),
+        )
+        .await;
+    let st_a: Value = h
+        .http
+        .get(format!("{}/public/links/{link_a}", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut cors_cfg = h.state.config.clone();
+    cors_cfg.probe_allowed_origin = Some("https://portal.example.com".to_owned());
+    let cors_state = simply_white_list::state::AppState::from_parts(
+        h.state.db.clone(),
+        cors_cfg,
+        h.state.cipher.clone(),
+        h.state.master_pin.clone(),
+        h.state.vault_client.clone(),
+    );
+    let cors_app = create_app(cors_state).into_make_service_with_connect_info::<SocketAddr>();
+    let cors_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cors_addr = cors_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cors_listener, cors_app).await;
+    });
+    let cors_probe = h
+        .http
+        .get(format!(
+            "http://{cors_addr}/public/probe?challenge={}",
+            st_a["probe_challenge"].as_str().unwrap()
+        ))
+        .header("X-Forwarded-For", "93.184.216.11")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cors_probe
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://portal.example.com")
+    );
+    assert_eq!(
+        cors_probe
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok()),
+        Some("Origin")
+    );
+}
+
+#[tokio::test]
+async fn live_daughter_permission_revocation_blocks_link_submit() {
+    let h = TestHarness::spawn(false).await;
+    let (d_id, d_key, d_sec) = h.create_daughter("RevokeTarget", &["vpn_users"]).await;
+    let (_, link_a) = h
+        .create_link(
+            &d_key,
+            &d_sec,
+            json!({ "group_name": "vpn_users", "welcome_message": "A", "max_uses": 2 }),
+        )
+        .await;
+
+    let (_, perms) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::GET,
+            &format!("/api/keys/{d_id}/groups"),
+            None,
+            None,
+        )
+        .await;
+    let perm_id = perms[0]["id"].as_str().unwrap();
+    let (rev_st, _) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::DELETE,
+            &format!("/api/keys/{d_id}/groups/{perm_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(rev_st, StatusCode::OK);
+
+    let (blocked_st, _) = h
+        .submit_public(&link_a, "93.184.216.99", "AfterRevoke", None)
+        .await;
+    assert_eq!(blocked_st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn renamed_vault_group_cleans_up_by_group_id_and_settings_and_audit() {
+    let h = TestHarness::spawn(false).await;
+    let (_, link_tok) = h
+        .create_link(
+            &h.master_key,
+            &h.master_secret,
+            json!({
+                "group_name": "vpn_users",
+                "welcome_message": "Rename test",
+                "whitelist_duration_days": 1
+            }),
+        )
+        .await;
+    let (st, _) = h
+        .submit_public(&link_tok, "93.184.216.77", "RenameVisitor", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(backdate_finite_grants(&h.state.db).await, 1);
+
+    // Rename upstream group in Vault from "vpn_users" to "vpn_users_v2" while keeping same UUID
+    {
+        let mut groups = h.vault.groups.lock().await;
+        for g in groups.iter_mut() {
+            if g["name"] == "vpn_users" {
+                g["name"] = Value::String("vpn_users_v2".to_owned());
+            }
+        }
+    }
+
+    let (st, rep) = run_cleanup_api(&h).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rep["checked"], 1);
+    assert_eq!(rep["removed_from_vault"], 1);
+    assert_eq!(rep["failed"], 0);
+    assert_eq!(count_pending_grants(&h).await, 0);
+
+    let deletes = h.vault.deletes.lock().await;
+    assert_eq!(deletes.len(), 1);
+    assert!(deletes[0].group_id.is_some());
+    assert!(deletes[0].group_name.is_none());
+
+    // Maintenance cleanup writes an audit log and settings returns trusted_proxies + counts
+    let (st, settings) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::GET,
+            "/api/settings",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(settings["trusted_proxies"].is_array());
+    assert!(settings["api_key_count"].as_u64().unwrap() >= 1);
+    assert!(settings["audit_log_count"].as_u64().unwrap() >= 1);
+
+    let (st, logs) = query_audit_master(&h, "/api/audit-logs?action=MAINTENANCE_CLEANUP").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(logs["total"], 1);
+}
+
+#[tokio::test]
+async fn rate_limiter_enforces_429_and_delete_key_returns_owned_links_details() {
+    let h = TestHarness::spawn(false).await;
+    let (d_id, d_key, d_sec) = h.create_daughter("RateLimitChild", &["vpn_users"]).await;
+    let _ = h
+        .create_link(
+            &d_key,
+            &d_sec,
+            json!({ "group_name": "vpn_users", "welcome_message": "Owned" }),
+        )
+        .await;
+
+    let (st, conflict) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::DELETE,
+            &format!("/api/keys/{d_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(conflict["owned_link_count"], 1);
+    assert_eq!(conflict["owned_links"].as_array().unwrap().len(), 1);
+
+    // Build a low-limit router sharing the same state to assert 429 enforcement cleanly
+    let mut strict_cfg = h.state.config.clone();
+    strict_cfg.public_rate_limit_per_minute = 2;
+    let strict_state = simply_white_list::state::AppState::from_parts(
+        h.state.db.clone(),
+        strict_cfg,
+        h.state.cipher.clone(),
+        h.state.master_pin.clone(),
+        h.state.vault_client.clone(),
+    );
+    let strict_app = create_app(strict_state).into_make_service_with_connect_info::<SocketAddr>();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, strict_app).await;
+    });
+
+    for expected in [
+        StatusCode::NOT_FOUND,
+        StatusCode::NOT_FOUND,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let r = h
+            .http
+            .get(format!("http://{addr}/public/links/nonexistenttoken123"))
+            .header("X-Forwarded-For", "93.184.216.200")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), expected);
+    }
 }

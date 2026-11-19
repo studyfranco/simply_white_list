@@ -21,6 +21,7 @@ pub struct Model {
     /// Action identifier, e.g. `KEY_CREATE`, `LINK_CREATE`, `LINK_USED`.
     pub action: String,
     /// Affected resource summary, e.g. `whitelist_link:<id>`.
+    #[sea_orm(column_type = "Text", nullable)]
     pub target_resource: Option<String>,
     /// Human-readable details about the operation.
     #[sea_orm(column_type = "Text", nullable)]

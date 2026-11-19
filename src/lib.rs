@@ -17,46 +17,83 @@ pub mod ip_detect;
 pub mod master;
 pub mod middleware;
 pub mod migration;
+pub mod ratelimit;
 pub mod replay;
 pub mod state;
 pub mod vault_client;
+
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware as axum_mw;
 use axum::routing::{delete, get, options, patch, post};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::config::Config;
-use crate::crypto::SecretCipher;
+use crate::crypto::{SecretCipher, check_key_canary};
+use crate::entities::{api_key, whitelist_link};
 use crate::master::{BootstrappedMaster, verify_and_bootstrap_master};
 use crate::state::AppState;
 use crate::vault_client::VaultClient;
 
-/// Initializes database, cipher, Vault client, `MasterPin` verification/bootstrap, and shared
-/// [`AppState`].
+/// Initializes database, cipher (with boot canary verification), Vault client, `MasterPin`
+/// verification/bootstrap and shared [`AppState`].
 ///
 /// # Errors
 ///
-/// Fails loudly if encryption configuration, database migration, `MasterPin` invariants, or
-/// Vault client initialization fails.
+/// Fails loudly if encryption configuration, database migration, secret key canary check,
+/// `MasterPin` invariants, or Vault client initialization fails.
 pub async fn setup_state(config: Config) -> Result<(AppState, Option<BootstrappedMaster>), String> {
-    let cipher = SecretCipher::from_raw(config.encryption_key_raw.as_deref())?;
+    let cipher = Arc::new(
+        SecretCipher::from_raw(config.encryption_key_raw.as_deref())
+            .map_err(|err| err.to_string())?,
+    );
     if !cipher.is_encrypted() {
         tracing::warn!(
             "WHITELIST_ENCRYPTION_KEY is not set; stored secrets use v1.plain encoding (NOT recommended outside local dev)"
         );
     }
 
-    let db = db::connect_and_migrate(&config.database_url)
+    let db = if db::is_in_memory_sqlite(&config.database_url) {
+        db::connect_and_migrate(&config.database_url).await
+    } else {
+        db::run_migrations_isolated(&config.database_url)
+            .await
+            .map_err(|err| format!("Database migration failed: {err}"))?;
+        db::connect(&config.database_url).await
+    }
+    .map_err(|err| format!("Database connection/migration failed: {err}"))?;
+
+    // Verify configured WHITELIST_ENCRYPTION_KEY against existing sealed secrets before serving.
+    let key_sample = api_key::Entity::find()
+        .filter(api_key::Column::SigningSecret.is_not_null())
+        .one(&db)
         .await
-        .map_err(|err| format!("Database connection/migration failed: {err}"))?;
+        .map_err(|err| format!("Key canary check query failed: {err}"))?
+        .and_then(|row| row.signing_secret);
+    let link_sample = whitelist_link::Entity::find()
+        .one(&db)
+        .await
+        .map_err(|err| format!("Link canary check query failed: {err}"))?
+        .map(|row| row.token_ciphertext);
+
+    let mut canary_samples = Vec::new();
+    if let Some(ref sample) = key_sample {
+        canary_samples.push(sample.as_str());
+    }
+    if let Some(ref sample) = link_sample {
+        canary_samples.push(sample.as_str());
+    }
+    check_key_canary(&cipher, &canary_samples).map_err(|err| format!("Startup aborted: {err}"))?;
 
     let (master_pin, bootstrapped) = verify_and_bootstrap_master(&db, &config, &cipher).await?;
     let vault_client = VaultClient::from_config(&config)?;
 
     let state = AppState::from_parts(db, config, cipher, master_pin, vault_client);
+
     Ok((state, bootstrapped))
 }
 
@@ -72,7 +109,9 @@ pub fn create_app(state: AppState) -> Router {
         )
         .route(
             "/keys/{id}",
-            patch(api::keys::update_key).delete(api::keys::delete_key),
+            patch(api::keys::update_key)
+                .put(api::keys::update_key)
+                .delete(api::keys::delete_key),
         )
         .route("/keys/{id}/rotate", post(api::keys::rotate_key_token))
         .route(
@@ -106,15 +145,7 @@ pub fn create_app(state: AppState) -> Router {
             middleware::auth_middleware,
         ));
 
-    let static_dir = state.config.static_dir.clone();
-    let index_file = ServeFile::new(static_dir.join("index.html"));
-    let static_service = ServeDir::new(&static_dir);
-
-    Router::new()
-        .route("/health", get(api::health::health))
-        .route("/healthz", get(api::health::health))
-        .route("/ready", get(api::health::ready))
-        .route("/readyz", get(api::health::ready))
+    let public_router = Router::new()
         .route("/l/{token}", get(api::public::serve_link_page))
         .route(
             "/public/probe",
@@ -128,6 +159,21 @@ pub fn create_app(state: AppState) -> Router {
             "/public/links/{token}/submit",
             post(api::public::submit_public_link),
         )
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::public_rate_limit_middleware,
+        ));
+
+    let static_dir = state.config.static_dir.clone();
+    let index_file = ServeFile::new(static_dir.join("index.html"));
+    let static_service = ServeDir::new(&static_dir);
+
+    Router::new()
+        .route("/health", get(api::health::health))
+        .route("/healthz", get(api::health::health))
+        .route("/ready", get(api::health::ready))
+        .route("/readyz", get(api::health::ready))
+        .merge(public_router)
         .nest("/api", api_router)
         .route_service("/", index_file)
         .nest_service("/static", static_service)

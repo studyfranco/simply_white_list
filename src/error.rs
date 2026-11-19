@@ -44,7 +44,7 @@ pub enum AppError {
     /// Unexpected internal invariant failure (`500`).
     #[error("{0}")]
     Internal(String),
-    /// Database layer error (`500`).
+    /// Database layer error (`500` or `503` when caused by transient lock/pool contention).
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
     /// Upstream `simply_ip_vault` communication or rejection error (`502`).
@@ -53,6 +53,37 @@ pub enum AppError {
     /// Required upstream configuration missing or service temporarily unavailable (`503`).
     #[error("{0}")]
     ServiceUnavailable(String),
+}
+
+/// Returns `true` when `err` represents a transient lock contention or connection pool timeout
+/// (`SQLITE_BUSY`/`SQLITE_LOCKED` including extended codes, `PoolTimedOut`, `ConnectionAcquire`,
+/// or `PostgreSQL` lock/deadlock SQLSTATEs).
+///
+/// Such failures should yield `503 Service Unavailable` so clients (and `CANONICAL_V1` callers
+/// after replay unrecord) know retrying is safe.
+#[must_use]
+pub fn is_transient_lock_error(err: &sea_orm::DbErr) -> bool {
+    if matches!(err, sea_orm::DbErr::ConnectionAcquire(_)) {
+        return true;
+    }
+    let (sea_orm::DbErr::Conn(runtime_err)
+    | sea_orm::DbErr::Exec(runtime_err)
+    | sea_orm::DbErr::Query(runtime_err)) = err
+    else {
+        return false;
+    };
+    let sea_orm::RuntimeErr::SqlxError(sqlx_err) = runtime_err else {
+        return false;
+    };
+    match sqlx_err.as_ref() {
+        sea_orm::SqlxError::PoolTimedOut => true,
+        sea_orm::SqlxError::Database(db_err) => match db_err.code().as_deref() {
+            Some("55P03" | "40001" | "40P01") => true,
+            Some(code) => code.parse::<u32>().is_ok_and(|n| matches!(n & 0xFF, 5 | 6)),
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 impl IntoResponse for AppError {
@@ -70,11 +101,19 @@ impl IntoResponse for AppError {
             }
             Self::Database(err) => {
                 tracing::error!(error = %err, "Database operation failed");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "Internal database error" })),
-                )
-                    .into_response()
+                if is_transient_lock_error(&err) {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": "Database busy or query timeout, please retry" })),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "Internal database error" })),
+                    )
+                        .into_response()
+                }
             }
             Self::Internal(msg) => {
                 tracing::error!(error = %msg, "Internal server error");
@@ -101,5 +140,37 @@ impl IntoResponse for AppError {
                 (status, Json(json!({ "error": other.to_string() }))).into_response()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{ConnAcquireErr, DbErr, RuntimeErr, SqlxError};
+
+    #[test]
+    fn transient_lock_errors_map_to_503() {
+        let pool_timeout = DbErr::Conn(RuntimeErr::SqlxError(std::sync::Arc::new(
+            SqlxError::PoolTimedOut,
+        )));
+        assert!(is_transient_lock_error(&pool_timeout));
+        assert_eq!(
+            AppError::Database(pool_timeout).into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let acquire = DbErr::ConnectionAcquire(ConnAcquireErr::Timeout);
+        assert!(is_transient_lock_error(&acquire));
+        assert_eq!(
+            AppError::Database(acquire).into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let syntax_err = DbErr::Custom("non-transient failure".to_owned());
+        assert!(!is_transient_lock_error(&syntax_err));
+        assert_eq!(
+            AppError::Database(syntax_err).into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

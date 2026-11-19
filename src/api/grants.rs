@@ -1,5 +1,6 @@
 //! Master-only inspection, manual revocation, and immediate cleanup sweep endpoints for pending
-//! scheduled Vault whitelist expirations (`(target_address, vault_group_name, expires_at)`).
+//! scheduled Vault whitelist expirations (`(target_address, vault_group_id, vault_group_name,
+//! expires_at)`).
 
 use axum::extract::State;
 use axum::{Extension, Json};
@@ -39,6 +40,8 @@ pub struct WhitelistGrantView {
     pub id: Uuid,
     /// Normalized CIDR pushed to Vault (`x.x.x.x/32` or `xxxx::/64`).
     pub target_address: String,
+    /// Target Vault `whitelist` group UUID, when recorded.
+    pub vault_group_id: Option<Uuid>,
     /// Target Vault `whitelist` group name.
     pub vault_group_name: String,
     /// Scheduled UTC cleanup timestamp (`05:00` local daily cutoff).
@@ -139,6 +142,7 @@ pub async fn revoke_grant(
         .vault_client
         .delete_whitelist_ip(
             &grant.target_address,
+            grant.vault_group_id,
             &grant.vault_group_name,
             state.config.vault_delete_hard,
         )
@@ -169,8 +173,8 @@ pub async fn revoke_grant(
     })))
 }
 
-/// Runs an immediate cleanup sweep of due expired whitelist entries against `simply_ip_vault`
-/// (Master-only).
+/// Runs an immediate cleanup sweep of due expired whitelist entries against `simply_ip_vault` and
+/// records an audit log entry (Master-only).
 ///
 /// # Errors
 ///
@@ -178,9 +182,24 @@ pub async fn revoke_grant(
 pub async fn trigger_cleanup(
     State(state): State<AppState>,
     Extension(AuthenticatedKey(caller)): Extension<AuthenticatedKey>,
+    Extension(ClientIp(client_ip)): Extension<ClientIp>,
 ) -> Result<Json<CleanupReport>, AppError> {
     require_master(&caller)?;
     let report = run_cleanup_sweep(&state, Utc::now()).await?;
+
+    create_audit_log(
+        &state.db,
+        AuditActor::from_key(&caller),
+        client_ip,
+        "MAINTENANCE_CLEANUP",
+        Some("whitelist_grants".to_owned()),
+        Some(format!(
+            "checked={}, removed={}, failed={}, purged_audit_logs={}",
+            report.checked, report.removed_from_vault, report.failed, report.purged_audit_logs
+        )),
+    )
+    .await?;
+
     Ok(Json(report))
 }
 
@@ -188,6 +207,7 @@ fn to_grant_view(g: whitelist_grant::Model) -> WhitelistGrantView {
     WhitelistGrantView {
         id: g.id,
         target_address: g.target_address,
+        vault_group_id: g.vault_group_id,
         vault_group_name: g.vault_group_name,
         expires_at: g.expires_at,
     }
