@@ -18,3 +18,5 @@ Packet filtering, general IAM, VPN operation, and banlist management are outside
 ## Example data
 
 Keep production endpoints, addresses, credentials, and visitor data out of this document. Use reserved domains such as `example.com` and `vault.example`, plus the documentation ranges `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, and `2001:db8::/32`.
+
+See also [the operator skill](.agents/skills/use-white-list/SKILL.md).

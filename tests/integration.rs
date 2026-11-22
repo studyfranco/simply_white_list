@@ -283,8 +283,7 @@ impl TestHarness {
         let sign_path = path_with_query;
         let raw_body = body
             .as_ref()
-            .map(|v| serde_json::to_string(v).expect("serialize body"))
-            .unwrap_or_default();
+            .map_or_default(|v| serde_json::to_string(v).expect("serialize body"));
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let ts = loop {
             let cur = self.ts_counter.load(Ordering::Relaxed);

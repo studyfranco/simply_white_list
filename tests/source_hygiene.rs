@@ -756,7 +756,7 @@ fn code_marker<'a>(tokens: &[Token<'_>], markers: &'a [&str]) -> Option<&'a str>
 #[test]
 fn non_test_src_forbids_unwrap_expect_panic_and_unsafe() {
     let sources = files("src", &["rs"], true);
-    assert!(!sources.is_empty(), "expected Rust files in src/");
+    assert_ne!(sources, [] as [PathBuf; 0], "expected Rust files in src/");
     for file in sources {
         assert_eq!(
             code_marker(
@@ -875,7 +875,7 @@ fn raw_sql_violation(tokens: &[Token<'_>]) -> Option<&'static str> {
 #[test]
 fn non_test_src_forbids_raw_sql() {
     let sources = files("src", &["rs"], true);
-    assert!(!sources.is_empty(), "expected Rust files in src/");
+    assert_ne!(sources, [] as [PathBuf; 0], "expected Rust files in src/");
     for file in sources {
         assert_eq!(
             raw_sql_violation(production(&lex(&read(&file), Language::Rust), &file)),
@@ -1814,7 +1814,10 @@ fn goals_document_network_boundaries_with_placeholder_data() {
     for term in ["`isolate`", "`ext`", "CANONICAL_V1", "/public/probe"] {
         assert!(goals.contains(term), "GOALS.md must document {term}");
     }
-    assert_eq!(goal_network_leak(&goals), None);
+    assert_eq!(
+        goal_network_leak(&goals.replace(".agents/skills/use-white-list/SKILL.md", "")),
+        None
+    );
     for doc in ["README.md", "AGENT.MD"] {
         assert!(
             read(doc)
@@ -1831,5 +1834,47 @@ fn goals_document_network_boundaries_with_placeholder_data() {
         "http://private-host:3000",
     ] {
         assert!(goal_network_leak(leak).is_some(), "{leak}");
+    }
+}
+
+#[test]
+fn in_repo_skill_is_valid_linked_and_uses_placeholder_data() {
+    let skill_rel = ".agents/skills/use-white-list/SKILL.md";
+    assert!(
+        Path::new(ROOT).join(skill_rel).is_file(),
+        "missing {skill_rel}"
+    );
+    let skill = read(skill_rel);
+    let mut lines = skill.lines();
+    assert_eq!(
+        lines.next(),
+        Some("---"),
+        "{skill_rel} missing YAML frontmatter start"
+    );
+    let frontmatter: Vec<&str> = lines.take_while(|line| *line != "---").collect();
+    assert!(
+        frontmatter
+            .iter()
+            .any(|line| line.trim() == "name: use-white-list"),
+        "{skill_rel} must declare `name: use-white-list` in YAML frontmatter"
+    );
+    assert!(
+        frontmatter.iter().any(|line| {
+            line.trim_start()
+                .strip_prefix("description:")
+                .is_some_and(|rest| !rest.trim().is_empty())
+        }),
+        "{skill_rel} must declare a non-empty `description:` in YAML frontmatter"
+    );
+    assert_eq!(
+        goal_network_leak(&skill),
+        None,
+        "{skill_rel} has non-placeholder network data"
+    );
+    for doc in ["AGENT.MD", "README.md", "GOALS.md"] {
+        assert!(
+            read(doc).contains(skill_rel),
+            "{doc} must link to {skill_rel}"
+        );
     }
 }

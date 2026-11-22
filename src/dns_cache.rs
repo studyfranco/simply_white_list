@@ -249,14 +249,15 @@ mod tests {
     #[tokio::test]
     async fn resolves_localhost_and_negative_caches_invalid_domain() {
         let cache = DnsCache::with_ttls(Duration::from_millis(300), Duration::from_millis(20));
-        assert!(!cache.resolve("localhost").await.is_empty());
-        assert!(cache.resolve("nonexistent.invalid").await.is_empty());
+        assert_ne!(cache.resolve("localhost").await, [] as [IpAddr; 0]);
+        assert_eq!(
+            cache.resolve("nonexistent.invalid").await,
+            [] as [IpAddr; 0]
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(
-            cache
-                .force_resolve_nets("nonexistent.invalid")
-                .await
-                .is_empty()
+        assert_eq!(
+            cache.force_resolve_nets("nonexistent.invalid").await,
+            [] as [IpNet; 0]
         );
     }
 }

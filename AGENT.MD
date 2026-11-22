@@ -1,4 +1,5 @@
-[Project goals and network boundaries](GOALS.md)
+- [Project goals and network boundaries](GOALS.md)
+- [Operator skill](.agents/skills/use-white-list/SKILL.md)
 
 # Agent Instructions (`simply_white_list`)
 

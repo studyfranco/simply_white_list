@@ -131,6 +131,7 @@ cargo test
 ```
 
 See also:
+- [Operator Skill](.agents/skills/use-white-list/SKILL.md)
 - [API_REFERENCE.md](API_REFERENCE.md)
 - [SCHEMA.MD](SCHEMA.MD)
 - [FILE_MAP.MD](FILE_MAP.MD)
