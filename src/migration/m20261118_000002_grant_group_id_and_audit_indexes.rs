@@ -2,131 +2,89 @@
 //! resilience across Vault group renames) plus secondary indexes on `vault_group_permissions` and
 //! `audit_logs`.
 
-use sea_orm_migration::prelude::*;
+use sea_orm::sea_query::{self, ColumnDef, Iden, Index, IndexOrder, Table};
+use sea_orm::{ConnectionTrait, DbErr};
 
-#[derive(DeriveMigrationName)]
-pub struct Migration;
+use super::runner::SchemaRunner;
 
-#[async_trait::async_trait]
-impl MigrationTrait for Migration {
-    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        if !manager
-            .has_column("whitelist_grants", "vault_group_id")
-            .await?
-        {
-            manager
-                .alter_table(
-                    Table::alter()
-                        .table(WhitelistGrants::Table)
-                        .add_column(ColumnDef::new(WhitelistGrants::VaultGroupId).uuid().null())
-                        .to_owned(),
-                )
-                .await?;
-        }
-
+pub(super) async fn up(manager: &SchemaRunner<'_, impl ConnectionTrait>) -> Result<(), DbErr> {
+    if !manager
+        .has_column("whitelist_grants", "vault_group_id")
+        .await?
+    {
         manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_whitelist_grants_vault_group_id")
+            .alter_table(
+                Table::alter()
                     .table(WhitelistGrants::Table)
-                    .col(WhitelistGrants::VaultGroupId)
+                    .add_column(ColumnDef::new(WhitelistGrants::VaultGroupId).uuid().null())
                     .to_owned(),
             )
             .await?;
-
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_vault_group_permissions_group_id")
-                    .table(VaultGroupPermissions::Table)
-                    .col(VaultGroupPermissions::VaultGroupId)
-                    .to_owned(),
-            )
-            .await?;
-
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_audit_logs_client_ip_timestamp")
-                    .table(AuditLogs::Table)
-                    .col(AuditLogs::ClientIp)
-                    .col((AuditLogs::Timestamp, IndexOrder::Desc))
-                    .to_owned(),
-            )
-            .await?;
-
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_audit_logs_api_key_name")
-                    .table(AuditLogs::Table)
-                    .col(AuditLogs::ApiKeyName)
-                    .to_owned(),
-            )
-            .await?;
-
-        manager
-            .create_index(
-                Index::create()
-                    .if_not_exists()
-                    .name("idx_audit_logs_api_key_prefix")
-                    .table(AuditLogs::Table)
-                    .col(AuditLogs::ApiKeyPrefix)
-                    .to_owned(),
-            )
-            .await?;
-
-        Ok(())
     }
 
-    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        for index in [
-            "idx_audit_logs_api_key_prefix",
-            "idx_audit_logs_api_key_name",
-            "idx_audit_logs_client_ip_timestamp",
-            "idx_vault_group_permissions_group_id",
+    manager
+        .create_index(
+            WhitelistGrants::Table,
             "idx_whitelist_grants_vault_group_id",
-        ] {
-            manager
-                .drop_index(Index::drop().name(index).if_exists().to_owned())
-                .await?;
-        }
+            Index::create()
+                .col(WhitelistGrants::VaultGroupId)
+                .to_owned(),
+        )
+        .await?;
 
-        if manager
-            .has_column("whitelist_grants", "vault_group_id")
-            .await?
-        {
-            manager
-                .alter_table(
-                    Table::alter()
-                        .table(WhitelistGrants::Table)
-                        .drop_column(WhitelistGrants::VaultGroupId)
-                        .to_owned(),
-                )
-                .await?;
-        }
+    manager
+        .create_index(
+            VaultGroupPermissions::Table,
+            "idx_vault_group_permissions_group_id",
+            Index::create()
+                .col(VaultGroupPermissions::VaultGroupId)
+                .to_owned(),
+        )
+        .await?;
 
-        Ok(())
-    }
+    manager
+        .create_index(
+            AuditLogs::Table,
+            "idx_audit_logs_client_ip_timestamp",
+            Index::create()
+                .col(AuditLogs::ClientIp)
+                .col((AuditLogs::Timestamp, IndexOrder::Desc))
+                .to_owned(),
+        )
+        .await?;
+
+    manager
+        .create_index(
+            AuditLogs::Table,
+            "idx_audit_logs_api_key_name",
+            Index::create().col(AuditLogs::ApiKeyName).to_owned(),
+        )
+        .await?;
+
+    manager
+        .create_index(
+            AuditLogs::Table,
+            "idx_audit_logs_api_key_prefix",
+            Index::create().col(AuditLogs::ApiKeyPrefix).to_owned(),
+        )
+        .await?;
+
+    Ok(())
 }
 
-#[derive(DeriveIden)]
+#[derive(Iden)]
 enum WhitelistGrants {
     Table,
     VaultGroupId,
 }
 
-#[derive(DeriveIden)]
+#[derive(Iden)]
 enum VaultGroupPermissions {
     Table,
     VaultGroupId,
 }
 
-#[derive(DeriveIden)]
+#[derive(Iden)]
 enum AuditLogs {
     Table,
     ClientIp,

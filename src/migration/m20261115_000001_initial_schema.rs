@@ -2,76 +2,24 @@
 //! `vault_group_permissions`, `whitelist_links`, `link_usages`, `whitelist_grants`, `audit_logs`,
 //! and indexes.
 
-use sea_orm_migration::prelude::*;
-use sea_orm_migration::sea_orm::DatabaseBackend;
+use sea_orm::sea_query::{
+    self, ColumnDef, Expr, ForeignKey, ForeignKeyAction, Iden, Index, IndexOrder, Table,
+};
+use sea_orm::{ConnectionTrait, DbErr};
 
-#[derive(DeriveMigrationName)]
-pub struct Migration;
+use super::runner::SchemaRunner;
 
-#[async_trait::async_trait]
-impl MigrationTrait for Migration {
-    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        create_api_keys(manager).await?;
-        create_vault_group_permissions(manager).await?;
-        create_whitelist_links(manager).await?;
-        create_link_usages(manager).await?;
-        create_whitelist_grants(manager).await?;
-        create_audit_logs(manager).await?;
-        Ok(())
-    }
-
-    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .drop_table(Table::drop().table(AuditLogs::Table).if_exists().to_owned())
-            .await?;
-        manager
-            .drop_table(
-                Table::drop()
-                    .table(WhitelistGrants::Table)
-                    .if_exists()
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .drop_table(
-                Table::drop()
-                    .table(LinkUsages::Table)
-                    .if_exists()
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .drop_table(
-                Table::drop()
-                    .table(WhitelistLinks::Table)
-                    .if_exists()
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .drop_table(
-                Table::drop()
-                    .table(VaultGroupPermissions::Table)
-                    .if_exists()
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .drop_index(
-                Index::drop()
-                    .name("idx_api_keys_master_marker")
-                    .if_exists()
-                    .to_owned(),
-            )
-            .await?;
-        manager
-            .drop_table(Table::drop().table(ApiKeys::Table).if_exists().to_owned())
-            .await?;
-        Ok(())
-    }
+pub(super) async fn up(manager: &SchemaRunner<'_, impl ConnectionTrait>) -> Result<(), DbErr> {
+    create_api_keys(manager).await?;
+    create_vault_group_permissions(manager).await?;
+    create_whitelist_links(manager).await?;
+    create_link_usages(manager).await?;
+    create_whitelist_grants(manager).await?;
+    create_audit_logs(manager).await?;
+    Ok(())
 }
 
-async fn create_api_keys(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+async fn create_api_keys(manager: &SchemaRunner<'_, impl ConnectionTrait>) -> Result<(), DbErr> {
     manager
         .create_table(
             Table::create()
@@ -93,6 +41,10 @@ async fn create_api_keys(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
                         .not_null()
                         .default(false),
                 )
+                .col(ColumnDef::new(ApiKeys::MasterMarker).integer().generated(
+                    Expr::case(Expr::col(ApiKeys::IsMaster), 1).finally(Option::<i32>::None),
+                    manager.get_database_backend() == sea_orm::DbBackend::Postgres,
+                ))
                 .col(ColumnDef::new(ApiKeys::ParentKeyId).uuid())
                 .col(ColumnDef::new(ApiKeys::BoundIps).text())
                 .col(
@@ -109,31 +61,11 @@ async fn create_api_keys(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
         )
         .await?;
 
-    // Engine-derived single-master constraint: nullable generated column under a unique index.
-    // Postgres requires STORED; SQLite requires VIRTUAL; MySQL accepts either.
-    let backend = manager.get_database_backend();
-    let storage = match backend {
-        DatabaseBackend::Postgres => "STORED",
-        _ => "VIRTUAL",
-    };
-    manager
-        .alter_table(
-            Table::alter()
-                .table(ApiKeys::Table)
-                .add_column(
-                    ColumnDef::new(ApiKeys::MasterMarker).integer().extra(format!(
-                        "GENERATED ALWAYS AS (CASE WHEN is_master THEN 1 ELSE NULL END) {storage}"
-                    )),
-                )
-                .to_owned(),
-        )
-        .await?;
-
     manager
         .create_index(
+            ApiKeys::Table,
+            "idx_api_keys_master_marker",
             Index::create()
-                .name("idx_api_keys_master_marker")
-                .table(ApiKeys::Table)
                 .col(ApiKeys::MasterMarker)
                 .unique()
                 .to_owned(),
@@ -142,18 +74,18 @@ async fn create_api_keys(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
 
     manager
         .create_index(
-            Index::create()
-                .name("idx_api_keys_prefix")
-                .table(ApiKeys::Table)
-                .col(ApiKeys::Prefix)
-                .to_owned(),
+            ApiKeys::Table,
+            "idx_api_keys_prefix",
+            Index::create().col(ApiKeys::Prefix).to_owned(),
         )
         .await?;
 
     Ok(())
 }
 
-async fn create_vault_group_permissions(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+async fn create_vault_group_permissions(
+    manager: &SchemaRunner<'_, impl ConnectionTrait>,
+) -> Result<(), DbErr> {
     manager
         .create_table(
             Table::create()
@@ -197,9 +129,9 @@ async fn create_vault_group_permissions(manager: &SchemaManager<'_>) -> Result<(
 
     manager
         .create_index(
+            VaultGroupPermissions::Table,
+            "idx_vault_group_permissions_key_group",
             Index::create()
-                .name("idx_vault_group_permissions_key_group")
-                .table(VaultGroupPermissions::Table)
                 .col(VaultGroupPermissions::ApiKeyId)
                 .col(VaultGroupPermissions::VaultGroupName)
                 .unique()
@@ -210,7 +142,9 @@ async fn create_vault_group_permissions(manager: &SchemaManager<'_>) -> Result<(
     Ok(())
 }
 
-async fn create_whitelist_links(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+async fn create_whitelist_links(
+    manager: &SchemaRunner<'_, impl ConnectionTrait>,
+) -> Result<(), DbErr> {
     manager
         .create_table(
             Table::create()
@@ -311,12 +245,14 @@ async fn create_whitelist_links(manager: &SchemaManager<'_>) -> Result<(), DbErr
     Ok(())
 }
 
-async fn create_whitelist_links_indexes(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+async fn create_whitelist_links_indexes(
+    manager: &SchemaRunner<'_, impl ConnectionTrait>,
+) -> Result<(), DbErr> {
     manager
         .create_index(
+            WhitelistLinks::Table,
+            "idx_whitelist_links_owner_created",
             Index::create()
-                .name("idx_whitelist_links_owner_created")
-                .table(WhitelistLinks::Table)
                 .col(WhitelistLinks::OwnerKeyId)
                 .col((WhitelistLinks::CreatedAt, IndexOrder::Desc))
                 .to_owned(),
@@ -325,18 +261,16 @@ async fn create_whitelist_links_indexes(manager: &SchemaManager<'_>) -> Result<(
 
     manager
         .create_index(
-            Index::create()
-                .name("idx_whitelist_links_expires_at")
-                .table(WhitelistLinks::Table)
-                .col(WhitelistLinks::ExpiresAt)
-                .to_owned(),
+            WhitelistLinks::Table,
+            "idx_whitelist_links_expires_at",
+            Index::create().col(WhitelistLinks::ExpiresAt).to_owned(),
         )
         .await?;
 
     Ok(())
 }
 
-async fn create_link_usages(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+async fn create_link_usages(manager: &SchemaRunner<'_, impl ConnectionTrait>) -> Result<(), DbErr> {
     manager
         .create_table(
             Table::create()
@@ -372,9 +306,9 @@ async fn create_link_usages(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
 
     manager
         .create_index(
+            LinkUsages::Table,
+            "idx_link_usages_link_created",
             Index::create()
-                .name("idx_link_usages_link_created")
-                .table(LinkUsages::Table)
                 .col(LinkUsages::LinkId)
                 .col((LinkUsages::CreatedAt, IndexOrder::Desc))
                 .to_owned(),
@@ -384,7 +318,9 @@ async fn create_link_usages(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     Ok(())
 }
 
-async fn create_whitelist_grants(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+async fn create_whitelist_grants(
+    manager: &SchemaRunner<'_, impl ConnectionTrait>,
+) -> Result<(), DbErr> {
     manager
         .create_table(
             Table::create()
@@ -419,12 +355,14 @@ async fn create_whitelist_grants(manager: &SchemaManager<'_>) -> Result<(), DbEr
     Ok(())
 }
 
-async fn create_whitelist_grants_indexes(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+async fn create_whitelist_grants_indexes(
+    manager: &SchemaRunner<'_, impl ConnectionTrait>,
+) -> Result<(), DbErr> {
     manager
         .create_index(
+            WhitelistGrants::Table,
+            "idx_whitelist_grants_target_group",
             Index::create()
-                .name("idx_whitelist_grants_target_group")
-                .table(WhitelistGrants::Table)
                 .col(WhitelistGrants::TargetAddress)
                 .col(WhitelistGrants::VaultGroupName)
                 .unique()
@@ -434,18 +372,16 @@ async fn create_whitelist_grants_indexes(manager: &SchemaManager<'_>) -> Result<
 
     manager
         .create_index(
-            Index::create()
-                .name("idx_whitelist_grants_expires_at")
-                .table(WhitelistGrants::Table)
-                .col(WhitelistGrants::ExpiresAt)
-                .to_owned(),
+            WhitelistGrants::Table,
+            "idx_whitelist_grants_expires_at",
+            Index::create().col(WhitelistGrants::ExpiresAt).to_owned(),
         )
         .await?;
 
     Ok(())
 }
 
-async fn create_audit_logs(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+async fn create_audit_logs(manager: &SchemaRunner<'_, impl ConnectionTrait>) -> Result<(), DbErr> {
     manager
         .create_table(
             Table::create()
@@ -482,9 +418,9 @@ async fn create_audit_logs(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
 
     manager
         .create_index(
+            AuditLogs::Table,
+            "idx_audit_logs_timestamp_desc",
             Index::create()
-                .name("idx_audit_logs_timestamp_desc")
-                .table(AuditLogs::Table)
                 .col((AuditLogs::Timestamp, IndexOrder::Desc))
                 .to_owned(),
         )
@@ -492,9 +428,9 @@ async fn create_audit_logs(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
 
     manager
         .create_index(
+            AuditLogs::Table,
+            "idx_audit_logs_action_timestamp_desc",
             Index::create()
-                .name("idx_audit_logs_action_timestamp_desc")
-                .table(AuditLogs::Table)
                 .col(AuditLogs::Action)
                 .col((AuditLogs::Timestamp, IndexOrder::Desc))
                 .to_owned(),
@@ -503,9 +439,9 @@ async fn create_audit_logs(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
 
     manager
         .create_index(
+            AuditLogs::Table,
+            "idx_audit_logs_api_key_id_timestamp",
             Index::create()
-                .name("idx_audit_logs_api_key_id_timestamp")
-                .table(AuditLogs::Table)
                 .col(AuditLogs::ApiKeyId)
                 .col((AuditLogs::Timestamp, IndexOrder::Desc))
                 .to_owned(),
@@ -515,7 +451,7 @@ async fn create_audit_logs(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     Ok(())
 }
 
-#[derive(DeriveIden)]
+#[derive(Iden)]
 enum ApiKeys {
     Table,
     Id,
@@ -531,7 +467,7 @@ enum ApiKeys {
     UpdatedAt,
 }
 
-#[derive(DeriveIden)]
+#[derive(Iden)]
 enum VaultGroupPermissions {
     Table,
     Id,
@@ -541,7 +477,7 @@ enum VaultGroupPermissions {
     CreatedAt,
 }
 
-#[derive(DeriveIden)]
+#[derive(Iden)]
 enum WhitelistLinks {
     Table,
     Id,
@@ -564,7 +500,7 @@ enum WhitelistLinks {
     UpdatedAt,
 }
 
-#[derive(DeriveIden)]
+#[derive(Iden)]
 enum LinkUsages {
     Table,
     Id,
@@ -577,7 +513,7 @@ enum LinkUsages {
     CreatedAt,
 }
 
-#[derive(DeriveIden)]
+#[derive(Iden)]
 enum WhitelistGrants {
     Table,
     Id,
@@ -586,7 +522,7 @@ enum WhitelistGrants {
     ExpiresAt,
 }
 
-#[derive(DeriveIden)]
+#[derive(Iden)]
 enum AuditLogs {
     Table,
     Id,

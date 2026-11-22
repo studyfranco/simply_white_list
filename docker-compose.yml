@@ -13,7 +13,6 @@ services:
       DATABASE_URL: "sqlite:///app/data/simply_white_list.db?mode=rwc"
       STATIC_DIR: "/app/static"
       RUST_LOG: "${RUST_LOG:-info,simply_white_list=info}"
-      TZ: "${TZ:-Europe/Paris}"
 
       # Recommended: 32+ char passphrase or 64-hex key for XChaCha20-Poly1305 encryption at rest.
       WHITELIST_ENCRYPTION_KEY: "${WHITELIST_ENCRYPTION_KEY:-}"
@@ -38,7 +37,7 @@ services:
       DEFAULT_LINK_MAX_USES: "${DEFAULT_LINK_MAX_USES:-1}"
       MAX_LINK_MAX_USES: "${MAX_LINK_MAX_USES:-1}"
 
-      # IP whitelist grant retention (0 = infinite; N >= 1 = N days + until daily cleanup time)
+      # IP whitelist grant retention (0 = infinite; N >= 1 = N days + until daily UTC cleanup time)
       DEFAULT_WHITELIST_DURATION_DAYS: "${DEFAULT_WHITELIST_DURATION_DAYS:-1}"
       MAX_WHITELIST_DURATION_DAYS: "${MAX_WHITELIST_DURATION_DAYS:-0}"
       WHITELIST_CLEANUP_HOUR: "${WHITELIST_CLEANUP_HOUR:-5}"

@@ -2,6 +2,7 @@
 
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// A single audit trail entry.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
@@ -27,7 +28,8 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub details: Option<String>,
     /// Event timestamp (UTC).
-    pub timestamp: DateTimeUtc,
+    #[serde(with = "time::serde::rfc3339")]
+    pub timestamp: OffsetDateTime,
 }
 
 /// Relations from `audit_logs`.

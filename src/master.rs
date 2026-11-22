@@ -3,10 +3,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
 };
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::config::Config;
@@ -136,7 +136,7 @@ pub async fn verify_and_bootstrap_master(
         .seal(&signing_secret)
         .map_err(|err| format!("Failed to seal bootstrapped master signing secret: {err}"))?;
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let id = Uuid::new_v4();
     let prefix = safe_prefix(&raw_key);
     let key_hash = sha256_hex(raw_key.as_bytes());
@@ -172,7 +172,7 @@ mod tests {
     use super::*;
 
     fn sample_key(id: Uuid, is_master: bool) -> api_key::Model {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         api_key::Model {
             id,
             name: "test".to_owned(),

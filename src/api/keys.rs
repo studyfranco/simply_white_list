@@ -6,7 +6,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
-use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, FromQueryResult, QueryFilter,
@@ -14,6 +13,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::api::audit::{AuditActor, create_audit_log};
@@ -107,7 +107,8 @@ pub struct GroupPermissionView {
     /// Vault group name.
     pub vault_group_name: String,
     /// Creation timestamp.
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Summary representation of an `api_keys` entry (secrets omitted).
@@ -130,9 +131,11 @@ pub struct ApiKeyView {
     /// Explicit Vault group grants attached to this key.
     pub allowed_groups: Vec<GroupPermissionView>,
     /// Creation timestamp (UTC).
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
     /// Last modification timestamp (UTC).
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// Response returned once on `POST /api/keys` containing the newly generated credentials.
@@ -250,7 +253,7 @@ pub async fn create_key(
     let signing_secret = generate_signing_secret();
     let sealed_secret = state.cipher.seal(&signing_secret)?;
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let key_id = Uuid::new_v4();
     let prefix = safe_prefix(&raw_key);
     let actor = AuditActor::from_key(&caller);
@@ -408,7 +411,7 @@ pub async fn update_key(
         }
     }
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     active.updated_at = Set(now);
 
     let txn = state
@@ -477,7 +480,7 @@ pub async fn rotate_key_token(
     let new_raw = generate_api_key();
     let new_prefix = safe_prefix(&new_raw);
     let new_hash = sha256_hex(new_raw.as_bytes());
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
 
     let mut active: api_key::ActiveModel = target.clone().into();
     active.key_hash = Set(new_hash);
@@ -536,7 +539,7 @@ pub async fn rotate_signing_secret(
 
     let mut active: api_key::ActiveModel = target.clone().into();
     active.signing_secret = Set(Some(sealed));
-    active.updated_at = Set(Utc::now());
+    active.updated_at = Set(OffsetDateTime::now_utc());
 
     let txn = state.db.begin().await?;
     active.update(&txn).await?;
@@ -792,7 +795,7 @@ pub async fn grant_key_group(
         )));
     }
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let txn = state.db.begin().await?;
     let perm = vault_group_permission::ActiveModel {
         id: Set(Uuid::new_v4()),

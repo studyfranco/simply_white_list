@@ -2,6 +2,7 @@
 
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// A single recorded consumption of a whitelist link.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
@@ -24,7 +25,8 @@ pub struct Model {
     /// Direct HTTP submitter IP resolved by the backend.
     pub client_ip: String,
     /// Submission timestamp (UTC).
-    pub created_at: DateTimeUtc,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Relations from `link_usages`.

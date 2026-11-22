@@ -15,15 +15,15 @@ axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 # All three SQL drivers stay enabled so the codebase remains strictly SQL-agnostic
 # and PostgreSQL/MySQL-ready while keeping SQLite as the zero-config default.
-sea-orm = { version = "2", features = ["sqlx-postgres", "sqlx-mysql", "sqlx-sqlite", "runtime-tokio-rustls", "macros", "with-uuid", "with-chrono"] }
-sea-orm-migration = { version = "2", features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql"] }
+sea-orm = { version = "2", default-features = false, features = ["sqlx-postgres", "sqlx-mysql", "sqlx-sqlite", "runtime-tokio-rustls", "macros", "with-uuid", "with-time", "with-json", "schema-sync"] }
+sea-schema = { version = "0.18", default-features = false, features = ["discovery", "probe", "runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql"] }
 ipnet = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
 sha2 = "0.11"
 hmac = "0.13"
 tower-http = { version = "0.7", features = ["fs", "trace"] }
@@ -46,3 +46,7 @@ tokio = { version = "1", features = ["full", "test-util"] }
 oxc_allocator = "=0.158.0"
 oxc_parser = "=0.158.0"
 oxc_span = "=0.158.0"
+
+[patch.crates-io]
+# SeaORM 2.0.4's weak optional feature edges retain unused packages in Cargo.lock.
+sea-orm = { path = "vendor/sea-orm" }

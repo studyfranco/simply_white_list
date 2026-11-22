@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use reqwest::{Client, Method, StatusCode, redirect::Policy};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -278,7 +278,7 @@ impl VaultClient {
             method.as_str(),
             sha256_hex(raw_body)
         );
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let mut guard = self.last_signed_ts.lock().await;
         let ts = match guard.get(&key).copied() {
             Some(prev) if prev >= now => prev.saturating_add(1),

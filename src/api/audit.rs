@@ -5,12 +5,12 @@ use std::net::IpAddr;
 use axum::Extension;
 use axum::Json;
 use axum::extract::State;
-use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DbErr,
     EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::api::guards::require_master;
@@ -75,7 +75,7 @@ pub async fn create_audit_log<C: ConnectionTrait>(
         action: Set(action.to_owned()),
         target_resource: Set(target_resource),
         details: Set(details),
-        timestamp: Set(Utc::now()),
+        timestamp: Set(OffsetDateTime::now_utc()),
     };
     entry.insert(db).await?;
     Ok(())
@@ -112,9 +112,9 @@ fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn parse_rfc3339_utc(param: &str, raw: &str) -> Result<DateTime<Utc>, AppError> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
+fn parse_rfc3339_utc(param: &str, raw: &str) -> Result<OffsetDateTime, AppError> {
+    OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+        .map(|dt| dt.to_offset(time::UtcOffset::UTC))
         .map_err(|_| AppError::BadRequest(format!("Malformed '{param}' RFC 3339 timestamp")))
 }
 
@@ -138,7 +138,8 @@ pub struct AuditLogItem {
     /// Human-readable operation details.
     pub details: Option<String>,
     /// UTC timestamp.
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub timestamp: OffsetDateTime,
 }
 
 /// Paginated audit log listing response.
@@ -247,7 +248,7 @@ mod tests {
     #[test]
     fn parse_rfc3339_utc_accepts_valid_and_rejects_malformed() {
         let parsed = parse_rfc3339_utc("since", "2026-11-15T12:30:00Z").expect("valid RFC 3339");
-        assert_eq!(parsed.to_rfc3339(), "2026-11-15T12:30:00+00:00");
+        assert_eq!(parsed, time::macros::datetime!(2026-11-15 12:30 UTC));
 
         let with_offset =
             parse_rfc3339_utc("until", "2026-11-15T14:30:00+02:00").expect("valid offset");

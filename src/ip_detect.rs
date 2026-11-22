@@ -5,12 +5,12 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 
-use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use rand::Rng;
 use serde::Serialize;
 use sha2::Sha256;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -237,7 +237,7 @@ pub fn sign_probe_token(
         return Err("Invalid probe challenge identifier");
     }
     let ttl_i64 = i64::try_from(ttl_seconds).unwrap_or(120);
-    let expires_at = Utc::now().timestamp() + ttl_i64;
+    let expires_at = OffsetDateTime::now_utc().unix_timestamp() + ttl_i64;
     let mut nonce = [0u8; 8];
     rand::rng().fill_bytes(&mut nonce);
     let payload = format!(
@@ -324,7 +324,7 @@ pub fn verify_probe_token(
     let expires_at: i64 = expires_str
         .parse()
         .map_err(|_| ProbeTokenError::MalformedOrForged("Invalid probe token expiry"))?;
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     if expires_at < now {
         return Err(ProbeTokenError::MalformedOrForged(
             "Probe token has expired; please reload the page",

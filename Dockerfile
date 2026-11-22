@@ -6,6 +6,7 @@ WORKDIR /usr/src/simply_white_list
 
 # Cache dependency compilation first
 COPY Cargo.toml Cargo.lock ./
+COPY vendor/sea-orm ./vendor/sea-orm
 RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src target/release/deps/simply_white_list*
 
 # Build application binary

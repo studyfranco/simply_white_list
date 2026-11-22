@@ -1323,7 +1323,7 @@
                 ['Default / Max Link TTL (h)', `${cfg.default_link_ttl_hours}h / ${cfg.max_link_ttl_hours}h`],
                 ['Default / Max Link Uses', `${cfg.default_link_max_uses} / ${cfg.max_link_max_uses === 0 ? 'unlimited' : cfg.max_link_max_uses}`],
                 ['Default / Max Whitelist Days', `${durDefault} / ${durMax}`],
-                ['Daily Vault Cleanup Time', `${hh}:${mm} (local container time)`],
+                ['Daily Vault Cleanup Time', `${hh}:${mm} (UTC)`],
                 ['Master Bypass Limits', cfg.master_bypass_link_limits ? 'Enabled' : 'Disabled'],
                 ['Local / Private Visitor IPs', 'Decided per link (loopback/link-local always ignored)'],
                 ['Encryption at Rest', cfg.encryption_at_rest ? 'XChaCha20-Poly1305' : 'Disabled (v1.plain)'],

@@ -1,3 +1,5 @@
+[Project goals and network boundaries](GOALS.md)
+
 # Simply White List
 
 A Rust (`axum` + `sea-orm`) invitation-link firewall self-registration service for the `simply_*` ecosystem, backed by [`simply_ip_vault`](../simply_ip_vault).
@@ -23,7 +25,7 @@ Operators (or delegated services using Daughter API keys) generate time-limited,
   - Without probe URLs, `simply_white_list` detects the visitor's direct connection IP (via `ConnectInfo` / `TrustedProxies`).
   - See [Dual-Stack Setup (Optional)](#dual-stack-setup-optional) below to detect both IPv4 and IPv6 simultaneously.
 - **Automatic Daily Vault Expiration Cleanup (Daily `05:00` Sweep) & Audit Log Retention**
-  - Each link specifies `whitelist_duration_days` (`0` = permanent/infinite; `N >= 1` = `N` days + remaining window until the next daily cleanup cutoff at `WHITELIST_CLEANUP_HOUR:WHITELIST_CLEANUP_MINUTE`, defaulting to `05:00` container local time).
+  - Each link specifies `whitelist_duration_days` (`0` = permanent/infinite; `N >= 1` = `N` days + remaining window until the next daily cleanup cutoff at `WHITELIST_CLEANUP_HOUR:WHITELIST_CLEANUP_MINUTE`, defaulting to `05:00` UTC).
   - Space-optimized tracking: `whitelist_grants` stores strictly finite `(target_address, vault_group_id, vault_group_name, expires_at)` pairs pending deletion (persisting independently of link deletion and surviving upstream group renames via `group_id`). Infinite grants store zero rows and cancel any pending expiration for the same `(ip, group)`, while overlapping finite submissions extend `expires_at` to the maximum deadline.
   - A background daily cron worker (plus startup catch-up sweep) deletes expired entries from `simply_ip_vault` via `DELETE /api/ips` (using `group_id` when recorded), prunes completed rows from DB, and sweeps aged `audit_logs` past `AUDIT_LOG_RETENTION_DAYS`.
 - **Vault Cause Attribution**
@@ -75,7 +77,7 @@ On first start against an empty database, the container logs the bootstrapped **
 | `MAX_LINK_MAX_USES` | `1` | Max uses allowed per link (`0` = allow unlimited links). |
 | `DEFAULT_WHITELIST_DURATION_DAYS` | `1` | Default visitor IP retention (`0` = infinite, `N >= 1` = `N` days + remaining window until daily cleanup). |
 | `MAX_WHITELIST_DURATION_DAYS` | `0` | Max retention days allowed (`0` = allow infinite grants). |
-| `WHITELIST_CLEANUP_HOUR` | `5` | Daily cleanup cron hour (`0..=23`, local container timezone `TZ`). |
+| `WHITELIST_CLEANUP_HOUR` | `5` | Daily cleanup cron hour (`0..=23`, UTC). |
 | `WHITELIST_CLEANUP_MINUTE` | `0` | Daily cleanup cron minute (`0..=59`). |
 | `AUDIT_LOG_RETENTION_DAYS` | `365` | Audit log retention in days (`0` disables pruning). |
 | `MASTER_BYPASS_LINK_LIMITS` | `false` | Allows Master key links to exceed `MAX_LINK_*` / `MAX_WHITELIST_DURATION_DAYS`. |
@@ -120,6 +122,9 @@ cargo clippy --all-targets -- -D warnings
 
 # Run unit, source hygiene, JS parse & mock-Vault integration tests
 cargo test
+
+# Pre-push checks (enable the Git hook with git config core.hooksPath .githooks)
+./scripts/pre_push.sh
 
 # Full live end-to-end suite (compiles & boots real simply_ip_vault + simply_white_list + cargo audit)
 ./scripts/test_e2e.sh

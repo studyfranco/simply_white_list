@@ -4,10 +4,10 @@
 
 use axum::extract::State;
 use axum::{Extension, Json};
-use chrono::{DateTime, Utc};
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::api::audit::{AuditActor, create_audit_log};
@@ -44,8 +44,9 @@ pub struct WhitelistGrantView {
     pub vault_group_id: Option<Uuid>,
     /// Target Vault `whitelist` group name.
     pub vault_group_name: String,
-    /// Scheduled UTC cleanup timestamp (`05:00` local daily cutoff).
-    pub expires_at: DateTime<Utc>,
+    /// Scheduled UTC cleanup timestamp (`05:00` UTC by default).
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
 }
 
 /// Paginated pending expiration listing response.
@@ -82,7 +83,7 @@ pub async fn list_grants(
         select = select.filter(whitelist_grant::Column::VaultGroupName.eq(group_name));
     }
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     if let Some(status) = query
         .status
         .as_deref()
@@ -185,7 +186,7 @@ pub async fn trigger_cleanup(
     Extension(ClientIp(client_ip)): Extension<ClientIp>,
 ) -> Result<Json<CleanupReport>, AppError> {
     require_master(&caller)?;
-    let report = run_cleanup_sweep(&state, Utc::now()).await?;
+    let report = run_cleanup_sweep(&state, OffsetDateTime::now_utc()).await?;
 
     create_audit_log(
         &state.db,

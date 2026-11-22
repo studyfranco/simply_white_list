@@ -326,7 +326,7 @@ pub struct Config {
     /// Maximum allowed IP whitelist grant duration in days (`MAX_WHITELIST_DURATION_DAYS`,
     /// default `0` = unlimited/infinite permitted).
     pub max_whitelist_duration_days: i32,
-    /// Hour of day (local container time, `0..=23`) when the daily cleanup cron runs
+    /// Hour of day (UTC, `0..=23`) when the daily cleanup cron runs
     /// (`WHITELIST_CLEANUP_HOUR`, default `5`).
     pub whitelist_cleanup_hour: u32,
     /// Minute of hour (`0..=59`) for the daily cleanup cron (`WHITELIST_CLEANUP_MINUTE`, default `0`).

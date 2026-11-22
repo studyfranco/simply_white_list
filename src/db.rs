@@ -9,9 +9,8 @@ use sea_orm::sqlx::sqlite::{
     SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
 };
 use sea_orm::{ConnectOptions, Database, DatabaseConnection, DbErr, SqlxSqliteConnector};
-use sea_orm_migration::{MigratorTrait, SchemaManager};
 
-use crate::migration::Migrator;
+use crate::migration;
 
 /// Default `SQLite` busy wait timeout (milliseconds) before raising `SQLITE_BUSY`.
 pub const DEFAULT_SQLITE_BUSY_TIMEOUT_MS: u64 = 30_000;
@@ -164,7 +163,7 @@ pub async fn run_migrations_isolated(database_url: &str) -> Result<(), DbErr> {
         Database::connect(opt).await?
     };
 
-    Migrator::up(&db, None).await?;
+    migration::run(&db).await?;
     db.close().await
 }
 
@@ -231,7 +230,7 @@ pub async fn connect(database_url: &str) -> Result<DatabaseConnection, DbErr> {
 pub async fn connect_and_migrate(database_url: &str) -> Result<DatabaseConnection, DbErr> {
     if is_in_memory_sqlite(database_url) {
         let db = connect(database_url).await?;
-        Migrator::up(&db, None).await?;
+        migration::run(&db).await?;
         return Ok(db);
     }
 
@@ -245,7 +244,7 @@ pub async fn connect_and_migrate(database_url: &str) -> Result<DatabaseConnectio
 ///
 /// Returns [`DbErr`] if the backend catalog query cannot be executed or the backend is unsupported.
 pub async fn has_index(db: &DatabaseConnection, table: &str, index: &str) -> Result<bool, DbErr> {
-    SchemaManager::new(db).has_index(table, index).await
+    migration::has_index(db, table, index).await
 }
 
 #[cfg(test)]
@@ -260,6 +259,50 @@ mod tests {
             "sqlite://foo.db?mode=memory&cache=shared"
         ));
         assert!(!is_in_memory_sqlite("sqlite:///tmp/test.db?mode=rwc"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_time_values_compare_with_existing_utc_text() {
+        use sea_orm::ConnectionTrait;
+        use sea_orm::sea_query::{Alias, ColumnDef, Expr, ExprTrait, Query, Table};
+        use time::macros::datetime;
+
+        let db = connect("sqlite::memory:").await.unwrap();
+        let table = Alias::new("timestamps");
+        let column = Alias::new("instant");
+        db.execute(
+            Table::create()
+                .table(table.clone())
+                .col(ColumnDef::new(column.clone()).timestamp_with_time_zone()),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            Query::insert()
+                .into_table(table.clone())
+                .columns([column.clone()])
+                .values_panic(["2026-11-15T05:00:00.001000001+00:00".into()])
+                .values_panic([datetime!(2026-11-15 05:00:00.001 UTC).into()]),
+        )
+        .await
+        .unwrap();
+
+        let records = db
+            .query_all(
+                Query::select()
+                    .column(column.clone())
+                    .from(table)
+                    .and_where(
+                        Expr::col(column.clone()).lte(datetime!(2026-11-15 05:00:00.001 UTC)),
+                    ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].try_get::<String>("", "instant").unwrap(),
+            "2026-11-15T05:00:00.001+00:00"
+        );
     }
 
     #[tokio::test]

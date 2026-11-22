@@ -7,6 +7,7 @@
 
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// An API key identity used to authenticate administrative and link-creation requests.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
@@ -33,9 +34,11 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub bound_ips: Option<String>,
     /// Creation timestamp (UTC).
-    pub created_at: DateTimeUtc,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
     /// Last modification timestamp (UTC).
-    pub updated_at: DateTimeUtc,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// Relations from `api_keys` to child entities.

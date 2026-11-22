@@ -10,12 +10,12 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::{Duration, Utc};
 use reqwest::{Client, Method};
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, PaginatorTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use time::{Duration, OffsetDateTime};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -252,7 +252,7 @@ impl TestHarness {
             static_dir: std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/static")),
         };
 
-        let (state, bootstrapped) = setup_state(config).await.expect("setup_state");
+        let (state, bootstrapped) = Box::pin(setup_state(config)).await.expect("setup_state");
         let master = bootstrapped.expect("fresh db bootstraps master");
         let app = create_app(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move {
@@ -267,7 +267,7 @@ impl TestHarness {
             master_secret: master.signing_secret,
             state,
             vault,
-            ts_counter: AtomicI64::new(Utc::now().timestamp()),
+            ts_counter: AtomicI64::new(OffsetDateTime::now_utc().unix_timestamp()),
         }
     }
 
@@ -285,7 +285,7 @@ impl TestHarness {
             .as_ref()
             .map(|v| serde_json::to_string(v).expect("serialize body"))
             .unwrap_or_default();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let ts = loop {
             let cur = self.ts_counter.load(Ordering::Relaxed);
             let next = if cur < now { now } else { cur + 1 };
@@ -398,7 +398,7 @@ async fn auth_replay_clock_skew_bound_ips_and_master_pin() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     // Expired timestamp -> 401
-    let stale_ts = Utc::now().timestamp() - 400;
+    let stale_ts = OffsetDateTime::now_utc().unix_timestamp() - 400;
     let stale_sig = sign_canonical_v1(
         &h.master_secret,
         "GET",
@@ -419,7 +419,7 @@ async fn auth_replay_clock_skew_bound_ips_and_master_pin() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     // Replay same (api_key, ts, sig) -> 200 then 401
-    let ts = Utc::now().timestamp();
+    let ts = OffsetDateTime::now_utc().unix_timestamp();
     let sig = sign_canonical_v1(
         &h.master_secret,
         "GET",
@@ -478,7 +478,7 @@ async fn auth_replay_clock_skew_bound_ips_and_master_pin() {
     assert_eq!(st, StatusCode::OK);
 
     // MasterPin invariant: inserting an extra is_master row fails closed on /api/*
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let rogue = api_key::ActiveModel {
         id: Set(Uuid::new_v4()),
         name: Set("RogueMaster".to_owned()),
@@ -1568,7 +1568,7 @@ async fn run_cleanup_api(h: &TestHarness) -> (StatusCode, Value) {
 }
 
 async fn backdate_finite_grants(db: &sea_orm::DatabaseConnection) -> usize {
-    let past = Utc::now() - Duration::minutes(5);
+    let past = OffsetDateTime::now_utc() - Duration::minutes(5);
     let due_grants = whitelist_grant::Entity::find()
         .all(db)
         .await
@@ -1639,11 +1639,17 @@ async fn audit_logs_supports_ecosystem_filters_and_rejects_bad_params() {
         assert!(res["total"].as_u64().unwrap() >= 1);
     }
 
-    let since = (Utc::now() - Duration::minutes(5))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    let since = (OffsetDateTime::now_utc() - Duration::minutes(5))
+        .replace_nanosecond(0)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
         .replace(':', "%3A");
-    let until = (Utc::now() + Duration::minutes(5))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    let until = (OffsetDateTime::now_utc() + Duration::minutes(5))
+        .replace_nanosecond(0)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
         .replace(':', "%3A");
     let (st, ranged) = query_audit_master(
         &h,

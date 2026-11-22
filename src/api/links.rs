@@ -4,7 +4,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
-use chrono::{DateTime, Duration, Utc};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, PaginatorTrait,
@@ -12,6 +11,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::api::audit::{AuditActor, create_audit_log};
@@ -95,13 +95,16 @@ pub struct LinkSummary {
     /// Derived lifecycle status (`active`, `expired`, `exhausted`, or `revoked`).
     pub status: &'static str,
     /// UTC expiration timestamp of the invitation link itself.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
     /// Administrative revocation flag.
     pub is_revoked: bool,
     /// Creation timestamp (UTC).
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
     /// Last modification timestamp (UTC).
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// A recorded visitor submission under `GET /api/links/{id}`.
@@ -120,7 +123,8 @@ pub struct LinkUsageView {
     /// Submitter's HTTP request IP.
     pub client_ip: String,
     /// Submission timestamp (UTC).
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Detailed view returned by `GET /api/links/{id}`.
@@ -143,7 +147,7 @@ pub struct ListLinksResponse {
 
 /// Computes the canonical lifecycle status label for a [`whitelist_link::Model`].
 #[must_use]
-pub fn compute_link_status(link: &whitelist_link::Model, now: DateTime<Utc>) -> &'static str {
+pub fn compute_link_status(link: &whitelist_link::Model, now: OffsetDateTime) -> &'static str {
     if link.is_revoked {
         "revoked"
     } else if link.expires_at <= now {
@@ -182,7 +186,7 @@ pub async fn list_links(
         select = select.filter(whitelist_link::Column::OwnerKeyId.eq(caller.id));
     }
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     if let Some(status_raw) = query
         .status
         .as_deref()
@@ -243,7 +247,7 @@ pub async fn create_link(
     let token_prefix = safe_prefix(&raw_token);
     let token_ciphertext = state.cipher.seal(&raw_token)?;
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let expires_at = now + Duration::seconds(ttl_secs);
     let link_id = Uuid::new_v4();
 
@@ -306,7 +310,7 @@ pub async fn get_link(
         .all(&state.db)
         .await?;
 
-    let summary = to_link_summary(&state, link, Utc::now())?;
+    let summary = to_link_summary(&state, link, OffsetDateTime::now_utc())?;
     let usage_views = usages
         .into_iter()
         .map(|u| LinkUsageView {
@@ -338,7 +342,7 @@ pub async fn revoke_link(
     StrictPath(link_id): StrictPath<Uuid>,
 ) -> Result<Json<LinkSummary>, AppError> {
     let link = load_scoped_link(&state, &caller, link_id).await?;
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
 
     let mut active: whitelist_link::ActiveModel = link.clone().into();
     active.is_revoked = Set(true);
@@ -420,7 +424,7 @@ async fn load_scoped_link(
 fn to_link_summary(
     state: &AppState,
     row: whitelist_link::Model,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<LinkSummary, AppError> {
     let token = state.cipher.unseal(&row.token_ciphertext).map_err(|err| {
         tracing::error!(link_id = %row.id, error = %err, "Failed to unseal link token");
@@ -553,7 +557,7 @@ fn resolve_duration_days(
 fn apply_status_filter(
     select: sea_orm::Select<whitelist_link::Entity>,
     status: &str,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<sea_orm::Select<whitelist_link::Entity>, AppError> {
     match status.to_ascii_lowercase().as_str() {
         "revoked" => Ok(select.filter(whitelist_link::Column::IsRevoked.eq(true))),

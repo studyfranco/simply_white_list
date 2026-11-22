@@ -3,6 +3,7 @@
 
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// A single Vault whitelist group grant attached to an API key.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
@@ -18,7 +19,8 @@ pub struct Model {
     /// Name of the Vault whitelist group (e.g. `vpn_friends`).
     pub vault_group_name: String,
     /// Timestamp when the permission was granted (UTC).
-    pub created_at: DateTimeUtc,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Relations from `vault_group_permissions`.

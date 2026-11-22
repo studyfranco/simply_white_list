@@ -8,6 +8,7 @@
 
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// A finite Vault whitelist entry scheduled for daily automatic deletion.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
@@ -22,8 +23,9 @@ pub struct Model {
     pub vault_group_id: Option<Uuid>,
     /// Target Vault `whitelist` group name (stored for display and fallback lookup).
     pub vault_group_name: String,
-    /// Scheduled UTC expiration timestamp (`05:00` local daily cleanup cutoff).
-    pub expires_at: DateTimeUtc,
+    /// Scheduled UTC expiration timestamp (`05:00` UTC daily cleanup cutoff).
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
 }
 
 /// Relations from `whitelist_grants` (intentionally standalone so deletions never cascade-break

@@ -3,6 +3,7 @@
 
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// A generated whitelist invitation link.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
@@ -44,13 +45,16 @@ pub struct Model {
     /// Number of successful visitor submissions recorded so far.
     pub used_count: i32,
     /// UTC expiration timestamp of the link itself.
-    pub expires_at: DateTimeUtc,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
     /// Administrative revocation flag.
     pub is_revoked: bool,
     /// Creation timestamp (UTC).
-    pub created_at: DateTimeUtc,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
     /// Last modification timestamp (UTC).
-    pub updated_at: DateTimeUtc,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// Relations from `whitelist_links`.

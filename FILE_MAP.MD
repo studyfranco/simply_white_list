@@ -13,10 +13,10 @@
 - `src/bound_ips.rs` & `src/dns_cache.rs` — CIDR / IP / hostname allowlist parsing and bounded DNS resolution cache.
 - `src/ip_detect.rs` — IPv4 `/32` and IPv6 `/64` normalization, loopback/link-local exclusion, per-link private-IP gating, HMAC probe proof token signing/verification.
 - `src/vault_client.rs` — Signed `CANONICAL_V1` client for `simply_ip_vault` (`GET /api/groups`, `POST /api/white`, `DELETE /api/ips`).
-- `src/cleanup.rs` — `N days + remaining time until daily 05:00` expiration computation, daily cron worker, startup catch-up sweep, supersede-safe Vault deletion.
+- `src/cleanup.rs` — `N days + remaining time until daily 05:00 UTC` expiration computation, daily cron worker, startup catch-up sweep, supersede-safe Vault deletion.
 - `src/error.rs` & `src/extract.rs` — Structured `AppError` JSON responses and strict path/query/JSON extractors.
 - `src/entities/` — `SeaORM` models (`api_key`, `vault_group_permission`, `whitelist_link`, `link_usage`, `whitelist_grant`, `audit_log`).
-- `src/migration/` — `SeaORM` migrations (`m20261115_000001_initial_schema`).
+- `src/migration/` — Ordered initial schema and grant group ID / audit index migrations. `runner.rs` applies SeaQuery DDL, tracks versions in `seaql_migrations`, and checks metadata with sea-schema probes.
 - `src/api/` — HTTP handlers: `auth`, `audit`, `grants`, `groups`, `guards`, `health`, `keys`, `links`, `public`, `settings`.
 
 ## Frontend (`static/`)
@@ -25,6 +25,12 @@
 - `static/style.css` & `static/favicon.svg` — KDE Plasma dark theme derived from sibling `simply_*` services.
 
 ## Tests & Scripts
-- `tests/source_hygiene.rs` — Zero-unwrap/panic, no-raw-SQL, `#[cfg(test)]` placement, `oxc_parser` JS parse, DOM ID cross-checks.
+- `tests/source_hygiene.rs` — Zero-unwrap/panic, no-raw-SQL, `#[cfg(test)]` placement, `oxc_parser` JS parse, DOM ID cross-checks, dependency and audit policy, and reserved example data in GOALS.md.
 - `tests/integration.rs` — End-to-end HTTP integration tests against an ephemeral mock `simply_ip_vault`.
 - `scripts/test_e2e.sh` — Live E2E test harness building and running a real `simply_ip_vault` alongside `simply_white_list`, plus `cargo audit`.
+- `scripts/pre_push.sh` and `.githooks/pre-push` — Local pre-push checks and Git hook.
+
+## Project documentation and dependencies
+
+- `GOALS.md` — Project scope, Vault interaction, and Docker network boundaries.
+- `vendor/sea-orm/` — SeaORM source and local patch for the lockfile and SQLite timestamp compatibility. See `PATCH.md` in that directory.

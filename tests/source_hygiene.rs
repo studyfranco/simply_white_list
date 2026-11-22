@@ -418,8 +418,10 @@ fn manifest_policy(manifest: &str) -> Result<(), &'static str> {
             .collect::<BTreeSet<_>>()
     };
     let orm = features("sea-orm");
-    if !orm.is_subset(&features("sea-orm-migration")) {
-        return Err("sea-orm-migration must enable all sea-orm sqlx-* features");
+    if orm != BTreeSet::from(["sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"])
+        || orm != features("sea-schema")
+    {
+        return Err("SeaORM and sea-schema must enable all three sqlx drivers");
     }
     Ok(())
 }
@@ -440,10 +442,11 @@ unsafe_code = 'forbid'
 all = { level = "warn", priority = -2 }
 pedantic = "warn"
 [dependencies]
-sea-orm = { version = "2", features = ["sqlx-sqlite", "sqlx-mysql"] }
-sea-orm-migration = { features = [
+sea-orm = { version = "2", features = ["sqlx-sqlite", "sqlx-mysql", "sqlx-postgres"] }
+sea-schema = { features = [
     "sqlx-sqlite",
     "sqlx-mysql",
+    "sqlx-postgres",
 ] }
 "#;
     assert_eq!(manifest_policy(valid), Ok(()));
@@ -598,13 +601,19 @@ fn rust_sources_forbid_clippy_suppressions_except_entity_model_booleans() {
 }
 
 #[test]
-fn rust_sources_forbid_ignored_tests() {
+fn rust_sources_forbid_allow_attributes_and_ignored_tests() {
     for file in files("src", &["rs"], true)
         .into_iter()
         .chain(files("tests", &["rs"], true))
     {
         let source = read(&file);
         let tokens = lex(&source, Language::Rust);
+        assert!(
+            !contains(&tokens, &["#", "[", "allow", "("])
+                && !contains(&tokens, &["#", "!", "[", "allow", "("]),
+            "{}: lint allow attributes are forbidden",
+            file.display()
+        );
         let has_ignore = tokens
             .windows(3)
             .any(|w| w[0].text == "#" && w[1].text == "[" && w[2].text == "ignore");
@@ -1638,5 +1647,189 @@ fn offline_asset_check_rejects_external_resources_and_svg_data() {
             None,
             "{source}"
         );
+    }
+}
+
+fn forbidden_dependency(source: &str) -> Option<&str> {
+    source
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')))
+        .find(|word| {
+            matches!(
+                *word,
+                "chrono" | "sea-orm-migration" | "sea_orm_migration" | "local-offset"
+            )
+        })
+}
+
+#[test]
+fn retired_dependencies_and_local_offset_are_absent() {
+    let files = [PathBuf::from("Cargo.toml"), PathBuf::from("Cargo.lock")]
+        .into_iter()
+        .chain(files("src", &["rs"], true))
+        .chain(
+            files("tests", &["rs"], true)
+                .into_iter()
+                .filter(|file| file != Path::new("tests/source_hygiene.rs")),
+        );
+    for file in files {
+        assert_eq!(
+            forbidden_dependency(&read(&file)),
+            None,
+            "{}",
+            file.display()
+        );
+    }
+}
+
+fn audit_suppression(source: &str) -> bool {
+    let tokens = lex(source, Language::Toml);
+    tokens.windows(3).any(|window| {
+        window[0].literal.unwrap_or(window[0].text) == "ignore"
+            && matches!(window[1].text, "=" | ":")
+            && (window[2].text == "["
+                || window[2]
+                    .literal
+                    .unwrap_or(window[2].text)
+                    .starts_with("RUSTSEC-"))
+    }) || source
+        .replace("\\\n", " ")
+        .split(['\'', '"', ' ', '\t', '\n', '='])
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|window| window[0] == "--ignore" && window[1].starts_with("RUSTSEC-"))
+}
+
+#[test]
+fn audit_configuration_has_no_advisory_suppressions() {
+    for file in [PathBuf::from(".cargo/audit.toml")]
+        .into_iter()
+        .chain(files(".github/workflows", &["yml", "yaml"], true))
+        .chain(files("scripts", &["sh", "toml", "yml", "yaml"], true))
+    {
+        assert!(!audit_suppression(&read(&file)), "{}", file.display());
+    }
+    for invalid in [
+        "cargo audit --ignore RUSTSEC-2026-0000",
+        "cargo audit --ignore='RUSTSEC-2026-0000'",
+        "cargo audit --ignore \\\n RUSTSEC-2026-0000",
+        "ignore = [\n  'RUSTSEC-2026-0000'\n]",
+        "ignore: RUSTSEC-2026-0000",
+    ] {
+        assert!(audit_suppression(invalid), "{invalid}");
+    }
+}
+
+fn permitted_goal_address(address: std::net::IpAddr) -> bool {
+    if address.is_loopback() {
+        return true;
+    }
+    match address {
+        std::net::IpAddr::V4(ip) => matches!(
+            ip.octets(),
+            [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _]
+        ),
+        std::net::IpAddr::V6(ip) => ip.segments().starts_with(&[0x2001, 0xdb8]),
+    }
+}
+
+fn goal_network_leak(source: &str) -> Option<String> {
+    for word in source.split(|ch: char| !(ch.is_ascii_hexdigit() || matches!(ch, '.' | ':' | '/')))
+    {
+        if let Ok(network) = word.parse::<ipnet::IpNet>() {
+            let minimum_prefix = match network.addr() {
+                std::net::IpAddr::V4(ip) if ip.is_loopback() => 8,
+                std::net::IpAddr::V4(_) => 24,
+                std::net::IpAddr::V6(ip) if ip.is_loopback() => 128,
+                std::net::IpAddr::V6(_) => 32,
+            };
+            if !permitted_goal_address(network.addr()) || network.prefix_len() < minimum_prefix {
+                return Some(word.to_owned());
+            }
+        }
+    }
+    let lower = source.to_ascii_lowercase();
+    for candidate in
+        lower.split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | ':')))
+    {
+        let candidate = candidate.trim_end_matches('.');
+        if let Ok(address) = candidate.parse::<std::net::IpAddr>() {
+            if !permitted_goal_address(address) {
+                return Some(candidate.to_owned());
+            }
+        } else {
+            // Strip ports before checking IPv4, domain names and explicitly used service hosts.
+            let host = candidate
+                .trim_start_matches('.')
+                .split(':')
+                .next()
+                .unwrap_or_default();
+            if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                if !permitted_goal_address(ip.into()) {
+                    return Some(host.to_owned());
+                }
+            } else if host.contains('.')
+                && ![
+                    "example.com",
+                    "example.net",
+                    "example.org",
+                    "example",
+                    "test",
+                    "localhost",
+                ]
+                .iter()
+                .any(|allowed| {
+                    host == *allowed
+                        || host
+                            .strip_suffix(allowed)
+                            .is_some_and(|prefix| prefix.ends_with('.'))
+                })
+            {
+                return Some(host.to_owned());
+            }
+        }
+    }
+    for url in lower.split("://").skip(1) {
+        let authority = url
+            .split(['/', '?', '#', '`', ' ', '\n'])
+            .next()
+            .unwrap_or_default();
+        if authority.contains('@') {
+            return Some(authority.to_owned());
+        }
+        let host = authority.split(':').next().unwrap_or_default();
+        if !host.contains('.')
+            && !authority.starts_with('[')
+            && !matches!(host, "localhost" | "simply-ip-vault")
+        {
+            return Some(host.to_owned());
+        }
+    }
+    None
+}
+
+#[test]
+fn goals_document_network_boundaries_with_placeholder_data() {
+    let goals = read("GOALS.md");
+    for term in ["`isolate`", "`ext`", "CANONICAL_V1", "/public/probe"] {
+        assert!(goals.contains(term), "GOALS.md must document {term}");
+    }
+    assert_eq!(goal_network_leak(&goals), None);
+    for doc in ["README.md", "AGENT.MD"] {
+        assert!(
+            read(doc)
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains("](GOALS.md)"))
+        );
+    }
+    for leak in [
+        "https://real.invalid",
+        "192.168.1.1:443",
+        "192.0.2.0/16",
+        "https://[2001:db9::1]:80",
+        "http://private-host:3000",
+    ] {
+        assert!(goal_network_leak(leak).is_some(), "{leak}");
     }
 }

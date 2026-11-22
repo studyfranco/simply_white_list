@@ -9,9 +9,9 @@ use axum::http::HeaderMap;
 use axum::http::header::CONTENT_LENGTH;
 use axum::middleware::Next;
 use axum::response::Response;
-use chrono::Utc;
 use ipnet::IpNet;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use time::OffsetDateTime;
 
 use crate::bound_ips::matches_bound_ips;
 use crate::crypto::{MAX_TIMESTAMP_SKEW_SECS, SIGNATURE_PREFIX, sha256_hex, verify_canonical_v1};
@@ -262,7 +262,7 @@ fn parse_canonical_headers(
         .parse()
         .map_err(|_| AppError::Unauthorized("Invalid X-Timestamp header".to_owned()))?;
 
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     if now.saturating_sub(timestamp).abs() > MAX_TIMESTAMP_SKEW_SECS {
         return Err(AppError::Unauthorized(
             "X-Timestamp is outside the allowed ±300s clock skew window".to_owned(),

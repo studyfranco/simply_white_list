@@ -13,13 +13,13 @@ use axum::http::header::{
 };
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter,
     SqliteTransactionMode, TransactionOptions, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::api::audit::{AuditActor, create_audit_log};
@@ -55,7 +55,8 @@ pub struct PublicLinkStatusResponse {
     /// Convenience boolean (`true` iff `status == "active"`).
     pub active: bool,
     /// Expiration timestamp of the link itself (UTC).
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
     /// Remaining usage slots (`None` when unlimited `max_uses == 0`).
     pub remaining_uses: Option<i32>,
     /// Whether this link accepts private/local network ranges (`RFC1918`, `CGNAT`, `ULA`).
@@ -94,7 +95,8 @@ pub struct SubmitPublicLinkResponse {
     /// Configured whitelist duration in days (`0` = infinite).
     pub whitelist_duration_days: i32,
     /// Scheduled UTC expiration instant when the cleanup cron removes this grant (`None` = infinite).
-    pub whitelist_expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub whitelist_expires_at: Option<OffsetDateTime>,
     /// Composed cause attached to the Vault record.
     pub applied_cause: String,
     /// Link's configured welcome message revealed now that submission succeeded.
@@ -226,7 +228,7 @@ pub async fn get_public_link_status(
     StrictPath(token): StrictPath<String>,
 ) -> Result<Json<PublicLinkStatusResponse>, AppError> {
     let link = find_link_by_token(&state, &token).await?;
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let status = compute_link_status(&link, now);
     let remaining_uses = if link.max_uses <= 0 {
         None
@@ -284,7 +286,7 @@ pub async fn submit_public_link(
     let visitor_name = sanitize_single_line(&payload.visitor_name, "visitor_name", 100, false)?;
     let link = find_link_by_token(&state, &token).await?;
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let status = compute_link_status(&link, now);
     if status != "active" {
         return Err(AppError::Gone(format!(
@@ -381,8 +383,8 @@ struct SubmissionRecord<'a> {
     pushed_v6: Option<&'a str>,
     applied_cause: &'a str,
     direct_ip: IpAddr,
-    expires_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
+    expires_at: Option<OffsetDateTime>,
+    now: OffsetDateTime,
 }
 
 async fn record_usage_grants_and_audit(
@@ -641,7 +643,7 @@ fn build_applied_cause(visitor_name: &str, cause_note: &str, owner_key_name: &st
 async fn claim_usage_slot(
     state: &AppState,
     link_id: Uuid,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<bool, AppError> {
     let txn = state
         .db

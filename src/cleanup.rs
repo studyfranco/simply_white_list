@@ -4,13 +4,13 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration as StdDuration;
 
-use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
     EntityTrait, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode, TransactionOptions,
     TransactionTrait,
 };
 use serde::Serialize;
+use time::{Duration, OffsetDateTime, Time, UtcOffset};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -38,19 +38,19 @@ pub struct CleanupReport {
 /// Computes the exact UTC expiration instant for a whitelist grant created at `submitted_at`:
 /// - `duration_days <= 0`: returns `None` (infinite whitelist).
 /// - `duration_days >= 1`: adds `duration_days` calendar days and rounds up to the next daily
-///   `cleanup_hour:cleanup_minute:00` local wall-clock instant.
+///   `cleanup_hour:cleanup_minute:00` UTC wall-clock instant.
 #[must_use]
 pub fn compute_whitelist_expiry(
-    submitted_at: DateTime<Utc>,
+    submitted_at: OffsetDateTime,
     duration_days: i32,
     cleanup_hour: u32,
     cleanup_minute: u32,
-) -> Option<DateTime<Utc>> {
+) -> Option<OffsetDateTime> {
     if duration_days <= 0 {
         return None;
     }
 
-    let min_valid_until = submitted_at + Duration::days(i64::from(duration_days));
+    let min_valid_until = submitted_at.saturating_add(Duration::days(i64::from(duration_days)));
     Some(next_wall_clock_at_or_after(
         min_valid_until,
         cleanup_hour,
@@ -63,25 +63,27 @@ pub fn compute_whitelist_expiry(
 /// after `after`.
 #[must_use]
 pub fn next_daily_cleanup_utc(
-    after: DateTime<Utc>,
+    after: OffsetDateTime,
     cleanup_hour: u32,
     cleanup_minute: u32,
-) -> DateTime<Utc> {
+) -> OffsetDateTime {
     next_wall_clock_at_or_after(after, cleanup_hour, cleanup_minute, true)
 }
 
 fn next_wall_clock_at_or_after(
-    anchor: DateTime<Utc>,
+    anchor: OffsetDateTime,
     hour: u32,
     minute: u32,
     strictly_after: bool,
-) -> DateTime<Utc> {
-    let local_anchor = anchor.with_timezone(&Local);
-    let target_time =
-        NaiveTime::from_hms_opt(hour.min(23), minute.min(59), 0).unwrap_or(NaiveTime::MIN);
-
-    let today = local_anchor.date_naive();
-    let today_candidate = resolve_local_datetime(today, target_time);
+) -> OffsetDateTime {
+    let today = anchor.to_offset(UtcOffset::UTC).date();
+    let target = Time::from_hms(
+        u8::try_from(hour.min(23)).unwrap_or(23),
+        u8::try_from(minute.min(59)).unwrap_or(59),
+        0,
+    )
+    .unwrap_or(Time::MIDNIGHT);
+    let today_candidate = today.with_time(target).assume_utc();
 
     let needs_next_day = if strictly_after {
         today_candidate <= anchor
@@ -90,23 +92,10 @@ fn next_wall_clock_at_or_after(
     };
 
     if needs_next_day {
-        let tomorrow = today.succ_opt().unwrap_or(today);
-        resolve_local_datetime(tomorrow, target_time)
+        today_candidate.saturating_add(Duration::days(1))
     } else {
         today_candidate
     }
-}
-
-fn resolve_local_datetime(date: NaiveDate, time: NaiveTime) -> DateTime<Utc> {
-    let naive = NaiveDateTime::new(date, time);
-    Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .or_else(|| Local.from_local_datetime(&naive).latest())
-        .map_or_else(
-            || DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc),
-            |dt| dt.with_timezone(&Utc),
-        )
 }
 
 async fn find_grant_pair<C: ConnectionTrait>(
@@ -148,7 +137,7 @@ pub async fn sync_grant_expiration_with_conn<C: ConnectionTrait>(
     target_address: &str,
     vault_group_id: Option<Uuid>,
     vault_group_name: &str,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<OffsetDateTime>,
 ) -> Result<(), DbErr> {
     let Some(new_exp) = expires_at else {
         if let Some(gid) = vault_group_id {
@@ -232,7 +221,7 @@ pub async fn sync_grant_expiration(
     target_address: &str,
     vault_group_id: Option<Uuid>,
     vault_group_name: &str,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<OffsetDateTime>,
 ) -> Result<(), AppError> {
     let mut attempt = 0usize;
     loop {
@@ -285,7 +274,13 @@ pub async fn purge_expired_audit_logs(
         return Ok(0);
     }
 
-    let cutoff = Utc::now() - Duration::days(retention_days);
+    let Some(cutoff) = retention_days
+        .checked_mul(86_400)
+        .and_then(|seconds| OffsetDateTime::now_utc().checked_sub(Duration::seconds(seconds)))
+        .filter(|cutoff| cutoff.year() >= 0)
+    else {
+        return Ok(0);
+    };
     let mut total_deleted = 0u64;
 
     loop {
@@ -337,7 +332,7 @@ pub async fn purge_expired_audit_logs(
 /// `report.failed` without halting remaining due entries.
 pub async fn run_cleanup_sweep(
     state: &AppState,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> Result<CleanupReport, AppError> {
     let due_grants = whitelist_grant::Entity::find()
         .filter(whitelist_grant::Column::ExpiresAt.lte(now))
@@ -418,7 +413,7 @@ pub fn spawn_cleanup_worker(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if state.vault_client.is_configured() {
-            match run_cleanup_sweep(&state, Utc::now()).await {
+            match run_cleanup_sweep(&state, OffsetDateTime::now_utc()).await {
                 Ok(rep) if rep.checked > 0 || rep.purged_audit_logs > 0 => {
                     tracing::info!(
                         ?rep,
@@ -436,17 +431,21 @@ pub fn spawn_cleanup_worker(
         }
 
         loop {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             let next_run = next_daily_cleanup_utc(
                 now,
                 state.config.whitelist_cleanup_hour,
                 state.config.whitelist_cleanup_minute,
             );
-            let wait_secs = (next_run - now).num_seconds().max(1);
+            let wait_secs = (next_run - now).whole_seconds().max(1);
             let wait_dur = StdDuration::from_secs(u64::try_from(wait_secs).unwrap_or(60));
 
+            let scheduled = next_run
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_else(|_| next_run.to_string());
+
             tracing::info!(
-                next_cleanup_utc = %next_run,
+                next_cleanup_utc = %scheduled,
                 wait_seconds = wait_secs,
                 "Scheduled next daily whitelist expiration cleanup"
             );
@@ -454,7 +453,7 @@ pub fn spawn_cleanup_worker(
             tokio::select! {
                 () = tokio::time::sleep(wait_dur) => {
                     if state.vault_client.is_configured() {
-                        match run_cleanup_sweep(&state, Utc::now()).await {
+                        match run_cleanup_sweep(&state, OffsetDateTime::now_utc()).await {
                             Ok(rep) => tracing::info!(?rep, "Daily whitelist cleanup sweep finished"),
                             Err(err) => tracing::error!(error = %err, "Daily whitelist cleanup sweep error"),
                         }
@@ -482,13 +481,16 @@ mod tests {
 
     #[test]
     fn compute_expiry_rounds_up_to_daily_cleanup_hour() {
-        let submitted = Utc.with_ymd_and_hms(2026, 11, 15, 14, 0, 0).unwrap();
+        let submitted = time::macros::datetime!(2026-11-15 14:00 UTC);
         assert!(compute_whitelist_expiry(submitted, 0, 5, 0).is_none());
 
         let exp = compute_whitelist_expiry(submitted, 1, 5, 0).expect("finite");
         assert!(exp >= submitted + Duration::days(1));
-        let local_exp = exp.with_timezone(&Local);
-        assert_eq!(local_exp.time(), NaiveTime::from_hms_opt(5, 0, 0).unwrap());
+        assert_eq!(exp, time::macros::datetime!(2026-11-17 05:00 UTC));
+        assert_eq!(
+            next_daily_cleanup_utc(exp, 5, 0),
+            time::macros::datetime!(2026-11-18 05:00 UTC)
+        );
     }
 
     #[tokio::test]
@@ -509,9 +511,9 @@ mod tests {
             0
         );
 
-        let t1 = Utc::now() + Duration::days(1);
-        let t2 = Utc::now() + Duration::days(3);
-        let t0 = Utc::now() + Duration::hours(6);
+        let t1 = OffsetDateTime::now_utc() + Duration::days(1);
+        let t2 = OffsetDateTime::now_utc() + Duration::days(3);
+        let t0 = OffsetDateTime::now_utc() + Duration::hours(6);
 
         sync_grant_expiration(&db, "93.184.216.1/32", Some(gid), "vpn", Some(t1))
             .await
@@ -571,8 +573,8 @@ mod tests {
         let db = connect_and_migrate("sqlite::memory:")
             .await
             .expect("sqlite memory");
-        let old_ts = Utc::now() - Duration::days(400);
-        let fresh_ts = Utc::now() - Duration::days(10);
+        let old_ts = OffsetDateTime::now_utc() - Duration::days(400);
+        let fresh_ts = OffsetDateTime::now_utc() - Duration::days(10);
 
         for (i, ts) in [(1, old_ts), (2, old_ts), (3, fresh_ts)] {
             audit_log::ActiveModel {

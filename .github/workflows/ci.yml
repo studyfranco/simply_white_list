@@ -40,3 +40,9 @@ jobs:
 
       - name: Run unit, hygiene & integration tests
         run: cargo test --verbose
+
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit
+
+      - name: Security audit
+        run: cargo audit --deny warnings

@@ -55,7 +55,7 @@ pub struct SettingsResponse {
     pub default_whitelist_duration_days: i32,
     /// Max IP whitelist grant duration in days (`0` = infinite permitted).
     pub max_whitelist_duration_days: i32,
-    /// Daily cleanup hour (local container time).
+    /// Daily cleanup hour (UTC).
     pub whitelist_cleanup_hour: u32,
     /// Daily cleanup minute.
     pub whitelist_cleanup_minute: u32,

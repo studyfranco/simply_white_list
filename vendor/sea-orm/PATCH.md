@@ -1,0 +1,3 @@
+# SeaORM 2.0.4
+
+The sources are from the published SeaORM 2.0.4 crate. The SQLite driver also preserves the existing UTC text encoding for timestamp binds so stored values, indexed comparisons, and equality checks remain compatible. The manifest omits upstream test target entries and two weak feature edges that retain unused packages in this application's lockfile. The `with-json` feature omits `chrono?/serde`, and `with-time` omits `sea-orm-arrow?/with-time`. This application uses neither optional dependency. The SQLite version check imports are gated with their existing feature to keep minimal builds warning-free. Recheck both edges when upgrading SeaORM so the local patch can be removed when no longer needed.

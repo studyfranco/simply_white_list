@@ -1,3 +1,5 @@
+[Project goals and network boundaries](GOALS.md)
+
 # Agent Instructions (`simply_white_list`)
 
 This repository implements `simply_white_list` in Rust (`edition = "2024"`), designed for the `simply_*` firewall ecosystem (`simply_ip_vault`, `simply_ip_exporter`, `simply_ip_sync`, `simply_hook_executor`).
@@ -10,9 +12,10 @@ This repository implements `simply_white_list` in Rust (`edition = "2024"`), des
 2. **Clippy Pedantic & Missing Docs**:
    - `Cargo.toml` sets `unsafe_code = "forbid"`, `clippy::all = "warn"`, `clippy::pedantic = "warn"`.
    - `src/lib.rs` enables `#![warn(missing_docs)]`.
-   - Always pass `cargo clippy --all-targets -- -D warnings`.
+   - Run `./scripts/pre_push.sh` before pushing. It checks formatting, Clippy, tests with zero failures and zero ignored, `cargo audit --deny warnings` with zero ignores, E2E shell syntax, and the dependency tree.
+   - Enable the repository hook with `git config core.hooksPath .githooks`. Git runs `.githooks/pre-push` on push.
 3. **SQL-Agnostic `SeaORM`**:
-   - Use SeaORM and SeaQuery for database access and schema changes. Zero raw SQL is allowed in `src/`, including `src/db.rs` and `src/migration/`. The source hygiene tests enforce this across production Rust files.
+   - The migration runner uses SeaORM transactions and SeaQuery DDL, and sea-schema probes for column and index checks. Preserve existing versions and history in `seaql_migrations`. Use SeaORM and SeaQuery for database access and schema changes. Zero raw SQL is allowed in `src/`, including `src/db.rs` and `src/migration/`. The source hygiene tests enforce this across production Rust files.
 4. **Master Key Integrity (`MasterPin`)**:
    - Only one `is_master = true` row may ever exist, enforced by the DB-level generated column `master_marker` + unique index AND verified at runtime by `MasterPin` on `/api/*`. Never add any API route to promote/create Master keys.
 5. **Group RBAC Precedence**:
@@ -21,10 +24,11 @@ This repository implements `simply_white_list` in Rust (`edition = "2024"`), des
 6. **`CANONICAL_V1` Full Target Signing**:
    - Inside Axum `.nest("/api", ...)`, `auth_middleware` extracts `OriginalUri` so signatures are verified against the unstripped `/api/...` path + query string (`METHOD\nPATH_AND_QUERY\nTIMESTAMP\nRAW_BODY`).
 7. **IP Policy & Cleanup Rules**:
+   - Use the `time` crate with UTC scheduling and RFC 3339 DTO timestamps. Keep the `local-offset` feature disabled.
    - IPv4 -> `/32`, IPv6 -> masked `/64`.
    - Loopback / link-local / unspecified / multicast / broadcast -> always rejected.
    - Private/local (`RFC1918`, `CGNAT`, `ULA`) -> governed strictly per-link via `whitelist_links.allow_private_ips`.
-   - Whitelist grant expiry (`duration_days >= 1`) = `submitted_at + N days` rounded up to next daily `WHITELIST_CLEANUP_HOUR:WHITELIST_CLEANUP_MINUTE` local container time; `0` = infinite (`expires_at = NULL`).
+   - Whitelist grant expiry (`duration_days >= 1`) = `submitted_at + N days` rounded up to next daily `WHITELIST_CLEANUP_HOUR:WHITELIST_CLEANUP_MINUTE` UTC; `0` = infinite (`expires_at = NULL`).
 8. **Frontend Static Assets (`static/`)**:
    - Strictly vanilla HTML/CSS/JS (no build step, no frameworks, KDE Plasma dark theme).
    - Never hardcode root `fetch('/...')`; always derive base path dynamically (`requestBase()` / `mountBase`).

@@ -248,23 +248,12 @@ if [ -z "$VAULT_DIR" ] || [ ! -f "$VAULT_DIR/Cargo.toml" ]; then
 fi
 log "Using real simply_ip_vault at: $VAULT_DIR"
 
-if command -v cargo-audit >/dev/null 2>&1; then
-    if (cd "$PROJECT_ROOT" && cargo audit --ignore RUSTSEC-2026-0459 >/dev/null 2>&1); then
-        PASS_COUNT=$((PASS_COUNT + 1))
-        log "${GREEN}[PASS]${RESET} cargo audit passed cleanly (with RUSTSEC-2026-0459 ignore)"
-    else
-        warn "cargo audit returned non-zero (running with --stale check in case offline)..."
-        if (cd "$PROJECT_ROOT" && cargo audit --stale --ignore RUSTSEC-2026-0459); then
-            PASS_COUNT=$((PASS_COUNT + 1))
-            log "${GREEN}[PASS]${RESET} cargo audit (--stale) passed"
-        else
-            FAIL_COUNT=$((FAIL_COUNT + 1))
-            err "cargo audit failed!"
-        fi
-    fi
-else
-    warn "cargo-audit binary not installed; skipping vulnerability scan."
+if ! (cd "$PROJECT_ROOT" && cargo audit --deny warnings); then
+    err "cargo audit failed!"
+    exit 1
 fi
+PASS_COUNT=$((PASS_COUNT + 1))
+log "${GREEN}[PASS]${RESET} cargo audit passed cleanly"
 
 # ── Build Both Binaries ──────────────────────────────────────────────────────
 log_section "2. Building simply_ip_vault & simply_white_list"
