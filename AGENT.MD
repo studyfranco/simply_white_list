@@ -1,9 +1,10 @@
-- [Project goals and network boundaries](GOALS.md)
+- [Documentation index](docs/INDEX.md)
+- [Project goals and network boundaries](docs/specs/GOALS.md)
 - [Operator skill](.agents/skills/use-white-list/SKILL.md)
 
 # Agent Instructions (`simply_white_list`)
 
-This repository implements `simply_white_list` in Rust (`edition = "2024"`), designed for the `simply_*` firewall ecosystem (`simply_ip_vault`, `simply_ip_exporter`, `simply_ip_sync`, `simply_hook_executor`).
+This repository implements `simply_white_list` in Rust (`edition = "2024"`), designed for the `simply_*` firewall ecosystem (`simply_ip_vault`, `simply_ip_exporter`, `simply_ip_sync`, `simply_hook_executor`). See [`docs/INDEX.md`](docs/INDEX.md) for the full documentation map (policy: **strictly 2 canonical root Markdown files** [`README.md`](README.md) and [`AGENT.MD`](AGENT.MD), **zero working `.md` files in Git**).
 
 ## Non-Negotiable Architecture Rules
 

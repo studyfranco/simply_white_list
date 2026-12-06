@@ -24,13 +24,24 @@ fn files(dir: impl AsRef<Path>, extensions: &[&str], recursive: bool) -> Vec<Pat
     let mut paths = Vec::new();
     for entry in fs::read_dir(Path::new(ROOT).join(dir)).expect("read repository directory") {
         let entry = entry.expect("read directory entry");
-        let path = dir.join(entry.file_name());
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some(".git" | "target" | "vendor" | "__pycache__")
+        ) {
+            continue;
+        }
+        let path = dir.join(name);
         if recursive && entry.file_type().expect("read file type").is_dir() {
             paths.extend(files(path, extensions, true));
         } else if path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| extensions.contains(&ext))
+            .is_some_and(|ext| {
+                extensions
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            })
         {
             paths.push(path);
         }
@@ -1810,22 +1821,40 @@ fn goal_network_leak(source: &str) -> Option<String> {
 
 #[test]
 fn goals_document_network_boundaries_with_placeholder_data() {
-    let goals = read("GOALS.md");
+    let goals = read("docs/specs/GOALS.md");
     for term in ["`isolate`", "`ext`", "CANONICAL_V1", "/public/probe"] {
-        assert!(goals.contains(term), "GOALS.md must document {term}");
+        assert!(
+            goals.contains(term),
+            "docs/specs/GOALS.md must document {term}"
+        );
     }
     assert_eq!(
-        goal_network_leak(&goals.replace(".agents/skills/use-white-list/SKILL.md", "")),
+        goal_network_leak(
+            &goals
+                .replace("../../.agents/skills/use-white-list/SKILL.md", "")
+                .replace(".agents/skills/use-white-list/SKILL.md", "")
+        ),
         None
     );
     for doc in ["README.md", "AGENT.MD"] {
+        let content = read(doc);
+        let head: Vec<_> = content.lines().take(10).collect();
         assert!(
-            read(doc)
-                .lines()
-                .next()
-                .is_some_and(|line| line.contains("](GOALS.md)"))
+            head.iter().any(|line| line.contains("](docs/INDEX.md)")),
+            "{doc} must link docs/INDEX.md near the top"
+        );
+        assert!(
+            head.iter()
+                .any(|line| line.contains("](docs/specs/GOALS.md)")),
+            "{doc} must link docs/specs/GOALS.md near the top"
         );
     }
+    assert!(
+        read("README.md")
+            .lines()
+            .any(|line| line.trim() == "## Last Update"),
+        "README.md must declare '## Last Update'"
+    );
     for leak in [
         "https://real.invalid",
         "192.168.1.1:443",
@@ -1835,6 +1864,125 @@ fn goals_document_network_boundaries_with_placeholder_data() {
     ] {
         assert!(goal_network_leak(leak).is_some(), "{leak}");
     }
+}
+
+fn is_forbidden_working_markdown(path: &Path) -> bool {
+    if !path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+    {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let upper_stem = stem.to_ascii_uppercase();
+    matches!(
+        upper_stem.as_str(),
+        "AGENT_NOTES" | "RESEARCH_BRIEF" | "NOTES" | "REPORT" | "SCRATCH"
+    ) || upper_stem.starts_with("BENCHMARK_")
+        || upper_stem.starts_with("AUDIT_")
+        || upper_stem.ends_with("_REPORT")
+        || upper_stem.ends_with("_NOTES")
+        || upper_stem.ends_with("_PLAN")
+}
+
+fn docs_index_missing_entries(index_text: &str, doc_paths: &[PathBuf]) -> Vec<String> {
+    doc_paths
+        .iter()
+        .filter_map(|path| {
+            if !path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+                })
+                || path == Path::new("docs/INDEX.md")
+            {
+                return None;
+            }
+            let rel = path.strip_prefix("docs").unwrap_or(path);
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            (!index_text.contains(&rel_str)).then_some(rel_str)
+        })
+        .collect()
+}
+
+#[test]
+fn root_has_only_canonical_markdown_and_no_working_reports() {
+    let mut root_mds: Vec<String> = files(".", &["md", "markdown"], false)
+        .into_iter()
+        .map(|p| {
+            p.strip_prefix(".")
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    root_mds.sort();
+    assert_eq!(
+        root_mds,
+        vec!["AGENT.MD", "README.md"],
+        "repository root may only contain AGENT.MD and README.md; move durable docs under docs/"
+    );
+
+    for path in files(".", &["md", "markdown"], true) {
+        assert!(
+            !is_forbidden_working_markdown(&path),
+            "working/scratch markdown must not live in git: {}",
+            path.display()
+        );
+    }
+
+    let docs_files = files("docs", &["md", "markdown"], true);
+    let missing_from_index = docs_index_missing_entries(&read("docs/INDEX.md"), &docs_files);
+    assert_eq!(
+        missing_from_index,
+        Vec::<String>::new(),
+        "every durable document under docs/ must be indexed in docs/INDEX.md"
+    );
+}
+
+#[test]
+fn documentation_hygiene_rejects_working_reports_and_unindexed_docs() {
+    for forbidden in [
+        "AGENT_NOTES.MD",
+        "NOTES.Md",
+        "REPORT.markdown",
+        "RESEARCH_BRIEF.md",
+        "BENCHMARK_VERIFICATION.md",
+        "docs/AUDIT_REPORT.md",
+        "src/SECURITY_COMPARISON_REPORT.md",
+        "tests/SESSION_NOTES.Md",
+        ".github/ROLLOUT_PLAN.markdown",
+    ] {
+        assert!(
+            is_forbidden_working_markdown(Path::new(forbidden)),
+            "{forbidden} must be rejected as a working markdown artifact"
+        );
+    }
+    for allowed in [
+        "README.md",
+        "AGENT.MD",
+        "docs/INDEX.md",
+        "docs/specs/GOALS.md",
+        "docs/contracts/UI_CONTRACT.md",
+    ] {
+        assert!(
+            !is_forbidden_working_markdown(Path::new(allowed)),
+            "{allowed} must be permitted as canonical documentation"
+        );
+    }
+    let missing = docs_index_missing_entries(
+        "- [specs/GOALS.md](specs/GOALS.md)\n",
+        &[
+            PathBuf::from("docs/INDEX.md"),
+            PathBuf::from("docs/specs/GOALS.md"),
+            PathBuf::from("docs/contracts/ORPHAN.md"),
+        ],
+    );
+    assert_eq!(missing, vec!["contracts/ORPHAN.md"]);
 }
 
 #[test]
@@ -1871,7 +2019,12 @@ fn in_repo_skill_is_valid_linked_and_uses_placeholder_data() {
         None,
         "{skill_rel} has non-placeholder network data"
     );
-    for doc in ["AGENT.MD", "README.md", "GOALS.md"] {
+    for doc in [
+        "AGENT.MD",
+        "README.md",
+        "docs/specs/GOALS.md",
+        "docs/INDEX.md",
+    ] {
         assert!(
             read(doc).contains(skill_rel),
             "{doc} must link to {skill_rel}"

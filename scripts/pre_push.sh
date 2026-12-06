@@ -24,6 +24,8 @@ fi
 
 cargo audit --deny warnings
 bash -n scripts/test_e2e.sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py
+./scripts/verify_req_traceability.sh
 
 # Cargo reports an unmatched package ID when the lockfile omits the crate entirely.
 if tree=$(cargo tree -i chrono 2>"$test_output"); then

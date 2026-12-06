@@ -1357,11 +1357,24 @@
         state.me = me;
 
         const tierBadge = el('caller-tier-badge');
-        tierBadge.className = me.is_master
-            ? 'badge badge-tier badge-tier-master'
-            : 'badge badge-tier badge-tier-daughter';
-        tierBadge.textContent = me.is_master ? 'Master' : 'Daughter';
-        tierBadge.title = `${me.name} (${me.prefix}...)`;
+        if (tierBadge) {
+            tierBadge.replaceChildren();
+            const dot = document.createElement('span');
+            dot.className = 'identity-pill-dot';
+            const tierLabel = document.createElement('span');
+            tierLabel.textContent = me.is_master ? 'Master' : 'Daughter';
+            tierBadge.append(dot, tierLabel);
+            if (me.name) {
+                const nameSpan = document.createElement('span');
+                nameSpan.className = 'identity-pill-name';
+                nameSpan.textContent = me.name;
+                tierBadge.appendChild(nameSpan);
+            }
+            tierBadge.className = me.is_master
+                ? 'identity-pill identity-pill-master'
+                : 'identity-pill identity-pill-daughter';
+            tierBadge.title = `${me.name} (${me.prefix}...)`;
+        }
 
         el('tab-btn-grants').classList.toggle('hidden', !me.is_master);
         el('tab-btn-keys').classList.toggle('hidden', !me.is_master);
@@ -1454,8 +1467,8 @@
             el('keys-table-body').innerHTML = '';
             el('audit-table-body').innerHTML = '';
             el('settings-kv-grid').innerHTML = '';
-            el('caller-tier-badge').className = 'badge badge-tier';
-            el('caller-tier-badge').textContent = '';
+            el('caller-tier-badge').className = 'identity-pill';
+            el('caller-tier-badge').replaceChildren();
             el('caller-tier-badge').removeAttribute('title');
             ['tab-btn-grants', 'tab-btn-keys', 'tab-btn-audit', 'tab-btn-settings'].forEach((id) => {
                 el(id).classList.add('hidden');

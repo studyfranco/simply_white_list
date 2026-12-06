@@ -64,11 +64,9 @@ body {
 @keyframes fadeIn {
     from {
         opacity: 0;
-        transform: translateY(6px);
     }
     to {
         opacity: 1;
-        transform: translateY(0);
     }
 }
 
@@ -189,13 +187,13 @@ body {
 }
 
 .login-card {
-    background-color: var(--bg-card);
-    border: 1px solid var(--border);
+    background-color: #383e45;
+    border: 1px solid #565b63;
     border-radius: var(--radius-lg);
     padding: 2.5rem 2rem;
     margin: auto;
     width: 100%;
-    max-width: 420px;
+    max-width: 440px;
     box-shadow: var(--shadow-lg);
     text-align: center;
     animation: fadeIn var(--transition-slow);
@@ -271,6 +269,51 @@ body {
     align-items: center;
     gap: 0.75rem;
     flex-wrap: wrap;
+}
+
+.identity-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.3rem 0.8rem;
+    border-radius: 100px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    background-color: rgba(61, 174, 233, 0.12);
+    color: var(--highlight);
+    border: 1px solid rgba(61, 174, 233, 0.35);
+    white-space: nowrap;
+    max-width: 100%;
+}
+
+.identity-pill-master {
+    background-color: rgba(28, 220, 154, 0.15);
+    color: var(--accent);
+    border-color: rgba(28, 220, 154, 0.4);
+}
+
+.identity-pill-daughter {
+    background-color: rgba(189, 195, 199, 0.12);
+    color: var(--text-muted);
+    border-color: var(--border);
+}
+
+.identity-pill-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background-color: currentColor;
+    flex-shrink: 0;
+}
+
+.identity-pill-name {
+    color: var(--text-main);
+    font-weight: 500;
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 240px;
 }
 
 /* ─── Cards ─────────────────────────────────────────────── */
@@ -1282,8 +1325,7 @@ input[type='checkbox']:checked::after {
 /* ─── Modals ────────────────────────────────────────────── */
 /* Ported from example/simply_ip_vault's own div-based .modal-overlay/.modal-card mechanism —
    plain elements shown/hidden by toggling `.hidden`, closed on backdrop click or Escape (wired in
-   app.js), rather than the native <dialog> element this crate used before. See AGENT_NOTES.MD for
-   the earlier native-<dialog> attempt and why it was replaced. */
+   app.js), rather than a native <dialog> element. */
 .modal-overlay {
     position: fixed;
     top: 0;
@@ -1309,9 +1351,9 @@ input[type='checkbox']:checked::after {
 .modal-card {
     width: 100%;
     max-width: clamp(520px, 46vw, 860px);
-    background-color: var(--bg-card);
+    background-color: #383e45;
     color: var(--text-main);
-    border: 1px solid var(--border);
+    border: 1px solid #565b63;
     border-radius: var(--radius-lg);
     padding: 1.5rem;
     box-shadow: var(--shadow-lg);
@@ -1360,9 +1402,8 @@ input[type='checkbox']:checked::after {
 /* A modal that holds a form (the reassignment dialog) scrolls inside the card on a short window
    rather than overflowing the viewport. */
 .modal-card-form {
-    max-width: clamp(600px, 56vw, 960px);
+    max-width: clamp(720px, 56vw, 960px);
     max-height: calc(100vh - 3rem);
-    background-color: #383e45;
     overflow-y: auto;
 }
 

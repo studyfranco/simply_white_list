@@ -1,4 +1,4 @@
-[Project goals and network boundaries](GOALS.md)
+[Documentation index](docs/INDEX.md) | [Project goals and network boundaries](docs/specs/GOALS.md) | [Features & REQs](docs/specs/FEATURES.md)
 
 # Simply White List
 
@@ -126,13 +126,28 @@ cargo test
 # Pre-push checks (enable the Git hook with git config core.hooksPath .githooks)
 ./scripts/pre_push.sh
 
+# Executable STDD black-box API + headless Chromium CDP suite
+./scripts/verify_req_traceability.sh
+PYTHONDONTWRITEBYTECODE=1 CHROMIUM_NO_SANDBOX=1 python3 -B tests_blackbox/run_blackbox.py --build
+
 # Full live end-to-end suite (compiles & boots real simply_ip_vault + simply_white_list + cargo audit)
 ./scripts/test_e2e.sh
 ```
 
 See also:
+- [Documentation Index](docs/INDEX.md)
 - [Operator Skill](.agents/skills/use-white-list/SKILL.md)
-- [API_REFERENCE.md](API_REFERENCE.md)
-- [SCHEMA.MD](SCHEMA.MD)
-- [FILE_MAP.MD](FILE_MAP.MD)
+- [FEATURES.md](docs/specs/FEATURES.md)
+- [API_REFERENCE.md](docs/contracts/API_REFERENCE.md)
+- [SCHEMA.MD](docs/contracts/SCHEMA.MD)
+- [UI_CONTRACT.md](docs/contracts/UI_CONTRACT.md)
+- [FILE_MAP.MD](docs/architecture/FILE_MAP.MD)
 - [AGENT.MD](AGENT.MD)
+
+---
+
+## Last Update
+
+- Reorganized durable documentation under indexed [`docs/INDEX.md`](docs/INDEX.md) (`docs/specs/`, `docs/contracts/`, `docs/architecture/`) keeping only [`README.md`](README.md) and [`AGENT.MD`](AGENT.MD) at repository root.
+- Added STDD v1.3.0 specification ([`docs/specs/FEATURES.md`](docs/specs/FEATURES.md), [`docs/contracts/UI_CONTRACT.md`](docs/contracts/UI_CONTRACT.md)), AST traceability gate ([`scripts/verify_req_traceability.sh`](scripts/verify_req_traceability.sh)), strictly black-box API + Chromium CDP acceptance suite (`tests_blackbox/`), and multi-stage CI workflow (`.github/workflows/ci.yml`).
+- Aligned WebUI `.identity-pill`, opacity-only `fadeIn`, and elevated modal/login Breeze Dark surfaces (`#383e45` / `#565b63`).

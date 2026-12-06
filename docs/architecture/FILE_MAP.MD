@@ -25,12 +25,17 @@
 - `static/style.css` & `static/favicon.svg` — KDE Plasma dark theme derived from sibling `simply_*` services.
 
 ## Tests & Scripts
-- `tests/source_hygiene.rs` — Zero-unwrap/panic, no-raw-SQL, `#[cfg(test)]` placement, `oxc_parser` JS parse, DOM ID cross-checks, dependency and audit policy, and reserved example data in GOALS.md.
+- `tests/source_hygiene.rs` — Zero-unwrap/panic, no-raw-SQL, `#[cfg(test)]` placement, `oxc_parser` JS parse, DOM ID cross-checks, dependency/audit policy, canonical 2-root-MD & `docs/INDEX.md` enforcement, and reserved example data in `docs/specs/GOALS.md`.
 - `tests/integration.rs` — End-to-end HTTP integration tests against an ephemeral mock `simply_ip_vault`.
+- `tests_blackbox/` — Strictly black-box STDD acceptance tests (`run_blackbox.py`, `cdp_helper.py`, `test_api_blackbox.py`, `test_ui_blackbox.py`) tagged with `@req("REQ-XXX")`.
+- `scripts/verify_req_traceability.sh` — Bidirectional AST traceability check (`docs/specs/FEATURES.md` <-> `tests_blackbox/`) and 4-stage CI enforcement.
 - `scripts/test_e2e.sh` — Live E2E test harness building and running a real `simply_ip_vault` alongside `simply_white_list`, plus `cargo audit`.
 - `scripts/pre_push.sh` and `.githooks/pre-push` — Local pre-push checks and Git hook.
 
 ## Project documentation and dependencies
 
-- `GOALS.md` — Project scope, Vault interaction, and Docker network boundaries.
+- `docs/INDEX.md` — Role-based documentation index.
+- `docs/specs/GOALS.md` — Project scope, Vault interaction, and Docker network boundaries.
+- `docs/specs/FEATURES.md` — STDD v1.3.0 executable `REQ-001`..`REQ-015` + Gherkin specification.
+- `docs/contracts/UI_CONTRACT.md` — Breeze Dark WebUI selector & viewport contract.
 - `vendor/sea-orm/` — SeaORM source and local patch for the lockfile and SQLite timestamp compatibility. See `PATCH.md` in that directory.
