@@ -22,6 +22,7 @@ if ! awk '
     exit 1
 fi
 
+[ -f Cargo.lock ] || cargo generate-lockfile --quiet
 cargo audit --deny warnings
 bash -n scripts/test_e2e.sh
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py

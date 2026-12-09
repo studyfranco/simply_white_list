@@ -46,7 +46,9 @@ jobs:
         run: cargo install --locked cargo-audit
 
       - name: Security audit
-        run: cargo audit --deny warnings
+        run: |
+          [ -f Cargo.lock ] || cargo generate-lockfile --quiet
+          cargo audit --deny warnings
 
   build:
     name: Build Docker image (${{ matrix.platform.pair }})

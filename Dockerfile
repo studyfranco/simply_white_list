@@ -5,14 +5,14 @@ FROM rust:1-bookworm AS builder
 WORKDIR /usr/src/simply_white_list
 
 # Cache dependency compilation first
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml ./
 COPY vendor/sea-orm ./vendor/sea-orm
 RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src target/release/deps/simply_white_list*
 
 # Build application binary
 COPY src ./src
 COPY static ./static
-RUN cargo build --release --locked
+RUN cargo build --release
 
 FROM debian:bookworm-slim AS runtime
 

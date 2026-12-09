@@ -30,7 +30,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -42,7 +42,9 @@ jobs:
         run: which cargo-audit || cargo install --locked cargo-audit
 
       - name: Security audit
-        run: cargo audit --deny warnings
+        run: |
+          [ -f Cargo.lock ] || cargo generate-lockfile --quiet
+          cargo audit --deny warnings
 
       - name: Verify black-box Python syntax
         run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py
@@ -52,6 +54,7 @@ jobs:
 
   unit-and-integration:
     name: Unit, Hygiene & Integration Tests
+    needs: quality-and-traceability
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -70,7 +73,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Install cargo-audit
         run: which cargo-audit || cargo install --locked cargo-audit
@@ -99,14 +102,14 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Install Chrome
         uses: browser-actions/setup-chrome@v2
         id: chrome
 
       - name: Build binary
-        run: cargo build --locked
+        run: cargo build
 
       - name: Run black-box acceptance suite
         env:

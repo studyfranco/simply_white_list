@@ -248,7 +248,7 @@ if [ -z "$VAULT_DIR" ] || [ ! -f "$VAULT_DIR/Cargo.toml" ]; then
 fi
 log "Using real simply_ip_vault at: $VAULT_DIR"
 
-if ! (cd "$PROJECT_ROOT" && cargo audit --deny warnings); then
+if ! (cd "$PROJECT_ROOT" && cargo generate-lockfile --quiet && cargo audit --deny warnings); then
     err "cargo audit failed!"
     exit 1
 fi
