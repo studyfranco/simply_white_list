@@ -147,7 +147,7 @@ See also:
 ---
 
 ## Last Update
-
+2026-12-15
 - Reorganized durable documentation under indexed [`docs/INDEX.md`](docs/INDEX.md) (`docs/specs/`, `docs/contracts/`, `docs/architecture/`) keeping only [`README.md`](README.md) and [`AGENT.MD`](AGENT.MD) at repository root.
 - Added STDD v1.3.0 specification ([`docs/specs/FEATURES.md`](docs/specs/FEATURES.md), [`docs/contracts/UI_CONTRACT.md`](docs/contracts/UI_CONTRACT.md)), AST traceability gate ([`scripts/verify_req_traceability.sh`](scripts/verify_req_traceability.sh)), strictly black-box API + Chromium CDP acceptance suite (`tests_blackbox/`), and multi-stage CI workflow (`.github/workflows/ci.yml`).
 - Aligned WebUI `.identity-pill`, opacity-only `fadeIn`, and elevated modal/login Breeze Dark surfaces (`#383e45` / `#565b63`).
