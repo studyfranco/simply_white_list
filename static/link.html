@@ -6,26 +6,12 @@
     <title>Whitelist Invitation — Simply White List</title>
     <link id="favicon-link" rel="icon" type="image/svg+xml" href="../static/favicon.svg">
     <link id="stylesheet-link" rel="stylesheet" href="../static/style.css">
-    <script>
-        (function () {
-            var p = window.location.pathname || '';
-            var m = p.match(/^(.*)\/l\/[^/]+\/$/);
-            if (m) {
-                var prefix = (m[1] || '').replace(/\/+$/, '');
-                var fav = document.getElementById('favicon-link');
-                var css = document.getElementById('stylesheet-link');
-                if (fav) fav.href = prefix + '/static/favicon.svg';
-                if (css) css.href = prefix + '/static/style.css';
-                window.__swlScriptSrc = prefix + '/static/link.js';
-            }
-        })();
-    </script>
 </head>
 <body>
     <main class="visitor-shell">
         <div class="visitor-card">
             <div class="logo mb-4">
-                <div class="logo-icon"></div>
+                <div class="logo-icon" aria-hidden="true"></div>
                 <h1>Server Access Whitelist</h1>
             </div>
 
@@ -85,13 +71,6 @@
         </div>
     </main>
 
-    <script>
-        (function () {
-            var s = document.createElement('script');
-            s.src = window.__swlScriptSrc || '../static/link.js';
-            s.async = false;
-            document.body.appendChild(s);
-        })();
-    </script>
+    <script src="../static/link.js"></script>
 </body>
 </html>

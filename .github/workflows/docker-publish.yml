@@ -7,11 +7,11 @@ name: Docker
 
 on:
   push:
-    branches: [ "master" ]
+    branches: [ "main", "master" ]
     # Publish semver tags as releases.
     tags: [ 'v*.*.*' ]
   pull_request:
-    branches: [ "master" ]
+    branches: [ "main", "master" ]
 
 env:
   # Use docker.io for Docker Hub if empty
@@ -49,6 +49,15 @@ jobs:
         run: |
           [ -f Cargo.lock ] || cargo generate-lockfile --quiet
           cargo audit --deny warnings
+
+      - name: Verify black-box Python syntax
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py
+
+      - name: Verify requirement traceability
+        run: ./scripts/verify_req_traceability.sh
+
+      - name: Verify E2E script syntax
+        run: bash -n scripts/test_e2e.sh
 
   build:
     name: Build Docker image (${{ matrix.platform.pair }})

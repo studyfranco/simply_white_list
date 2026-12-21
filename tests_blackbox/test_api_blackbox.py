@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import socket
+import threading
 import time
 import unittest
 import urllib.error
@@ -10,7 +13,10 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from run_blackbox import CTX, CanonicalClient, req
+from run_blackbox import CTX, CanonicalClient, DaemonInstance, SyntheticVaultServer, req
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _http_call(
@@ -26,7 +32,7 @@ def _http_call(
         req_headers.setdefault("Content-Type", "application/json")
     request = urllib.request.Request(url, data=data, method=method, headers=req_headers)
     try:
-        with urllib.request.urlopen(request, timeout=10) as resp:
+        with _NO_PROXY_OPENER.open(request, timeout=10) as resp:
             return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
     except urllib.error.HTTPError as err:
         return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
@@ -237,6 +243,8 @@ class ApiBlackboxTests(unittest.TestCase):
         )
         c_one = CanonicalClient(master.base_url, d_one["api_key"], d_one["signing_secret"])
         c_two = CanonicalClient(master.base_url, d_two["api_key"], d_two["signing_secret"])
+        link_id: str | None = None
+        strict_link: dict[str, Any] | None = None
         try:
             # Non-master exceeding ceilings rejected
             s_ceil, _, _ = c_one.request(
@@ -366,9 +374,9 @@ class ApiBlackboxTests(unittest.TestCase):
             master.json("DELETE", f"/api/links/{strict_link['id']}", expected_status=(200, 204))
             master.json("DELETE", f"/api/links/{link_id}", expected_status=(200, 204))
         finally:
-            if "link_id" in locals():
+            if link_id is not None:
                 master.request("DELETE", f"/api/links/{link_id}")
-            if "strict_link" in locals():
+            if strict_link is not None:
                 master.request("DELETE", f"/api/links/{strict_link['id']}")
             master.json("DELETE", f"/api/keys/{d_one['key']['id']}", expected_status=(200, 204, 404))
             master.json("DELETE", f"/api/keys/{d_two['key']['id']}", expected_status=(200, 204, 404))
@@ -479,3 +487,215 @@ class ApiBlackboxTests(unittest.TestCase):
             expected_status=200,
         )["logs"]
         self.assertTrue(any(row["id"] == audits[0]["id"] for row in inc))
+
+    @req("REQ-004")
+    def test_duplicate_and_concurrent_group_permission_grant_returns_409(self) -> None:
+        master: CanonicalClient = CTX["daemon"].client()
+        daughter = master.json(
+            "POST",
+            "/api/keys",
+            {"name": "bb-dup-group-daughter", "allowed_groups": ["Main_Whitelist"]},
+            expected_status=201,
+        )
+        d_id = daughter["key"]["id"]
+        try:
+            # Sequential duplicate grant must return 409 Conflict (never 500)
+            st_dup, _, body_dup = master.request(
+                "POST",
+                f"/api/keys/{d_id}/groups",
+                json_body={"group_name": "Main_Whitelist"},
+            )
+            self.assertEqual(
+                st_dup,
+                409,
+                f"Expected 409 Conflict on duplicate group grant, got {st_dup}: {body_dup.decode('utf-8', 'replace')}",
+            )
+            err_json = json.loads(body_dup.decode("utf-8"))
+            self.assertTrue(err_json.get("error"))
+
+            # Concurrent duplicate grants for Guest_Whitelist: exactly one succeeds, others return 409 (zero 500s)
+            barrier = threading.Barrier(6)
+
+            def _grant_guest(_idx: int) -> tuple[int, str]:
+                c = CanonicalClient(
+                    master.base_url,
+                    master.api_key,
+                    master.signing_secret,
+                )
+                barrier.wait(timeout=5)
+                st, _, b = c.request(
+                    "POST",
+                    f"/api/keys/{d_id}/groups",
+                    json_body={"group_name": "Guest_Whitelist"},
+                )
+                return st, b.decode("utf-8", "replace")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(pool.map(_grant_guest, range(6)))
+
+            statuses = [r[0] for r in results]
+            self.assertNotIn(500, statuses, f"Concurrent group grant produced 500: {results}")
+            self.assertEqual(
+                sum(1 for s in statuses if s in (200, 201)),
+                1,
+                f"Expected exactly 1 successful grant, got {results}",
+            )
+            self.assertEqual(
+                sum(1 for s in statuses if s == 409),
+                5,
+                f"Expected 5 409 Conflict responses, got {results}",
+            )
+
+            perms = master.json("GET", f"/api/keys/{d_id}/groups", expected_status=200)
+            guest_perms = [p for p in perms if p["vault_group_name"] == "Guest_Whitelist"]
+            self.assertEqual(len(guest_perms), 1)
+        finally:
+            master.request("DELETE", f"/api/keys/{d_id}")
+
+    @req("REQ-006")
+    def test_link_ttl_hours_overflow_rejected_cleanly(self) -> None:
+        master: CanonicalClient = CTX["daemon"].client()
+        # 2562047788015216 * 3600 overflows signed 64-bit integer seconds
+        overflow_hours = 2562047788015216
+        st, _, body = master.request(
+            "POST",
+            "/api/links",
+            json_body={
+                "group_name": "Main_Whitelist",
+                "welcome_message": "Overflow TTL test",
+                "ttl_hours": overflow_hours,
+            },
+        )
+        self.assertIn(
+            st,
+            (400, 422),
+            f"Expected 400/422 on overflowing ttl_hours, got {st}: {body.decode('utf-8', 'replace')}",
+        )
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertTrue(parsed.get("error"))
+
+        # Isolated daemon with overflowing DEFAULT_LINK_TTL_HOURS / MAX_LINK_TTL_HOURS must not panic or wrap
+        vault = CTX["vault"]
+        iso = DaemonInstance(
+            CTX["bin_path"],
+            vault_url=vault.url(),
+            vault_api_key=vault.vault_api_key,
+            vault_signing_secret=vault.vault_signing_secret,
+            extra_env={
+                "DEFAULT_LINK_TTL_HOURS": str(overflow_hours),
+                "MAX_LINK_TTL_HOURS": str(overflow_hours),
+            },
+        )
+        try:
+            iso.start(wait_ready=True)
+            iso_master = iso.client()
+            st_iso, _, body_iso = iso_master.request(
+                "POST",
+                "/api/links",
+                json_body={
+                    "group_name": "Main_Whitelist",
+                    "welcome_message": "Overflow config TTL test",
+                },
+            )
+            self.assertIn(
+                st_iso,
+                (400, 422, 500),
+                f"Expected structured 400/422/500 on overflowing config TTL, got {st_iso}: {body_iso.decode('utf-8', 'replace')}",
+            )
+            err_iso = json.loads(body_iso.decode("utf-8"))
+            self.assertTrue(err_iso.get("error"))
+        finally:
+            iso.stop(cleanup=True)
+
+    @req("REQ-005", "REQ-009")
+    def test_unreachable_vault_502_omits_internal_vault_url(self) -> None:
+        vault_key = "blackbox-temp-vault-key"
+        vault_sec = "blackbox-temp-vault-sec"
+
+        # 1. REQ-005: Cold instance pointing at unreachable Vault -> GET /api/vault-groups returns 502 without leaking URL
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            dead_port_cold = int(s.getsockname()[1])
+
+        cold_iso = DaemonInstance(
+            CTX["bin_path"],
+            vault_url=f"http://127.0.0.1:{dead_port_cold}",
+            vault_api_key=vault_key,
+            vault_signing_secret=vault_sec,
+        )
+        try:
+            cold_iso.start(wait_ready=True)
+            st_groups, _, body_groups = cold_iso.client().request("GET", "/api/vault-groups")
+            text_groups = body_groups.decode("utf-8", "replace")
+            self.assertEqual(
+                st_groups,
+                502,
+                f"Expected 502 from /api/vault-groups, got {st_groups}: {text_groups}",
+            )
+            self.assertNotIn(
+                str(dead_port_cold),
+                text_groups,
+                f"VAULT_BASE_URL port leaked in /api/vault-groups 502: {text_groups}",
+            )
+            self.assertNotIn(
+                "127.0.0.1",
+                text_groups,
+                f"VAULT_BASE_URL host leaked in /api/vault-groups 502: {text_groups}",
+            )
+            self.assertNotIn(
+                "http://",
+                text_groups,
+                f"VAULT_BASE_URL scheme leaked in /api/vault-groups 502: {text_groups}",
+            )
+        finally:
+            cold_iso.stop(cleanup=True)
+
+        # 2. REQ-009: Link created while Vault is up, then Vault stops -> POST /public/links/{token}/submit returns 502 without leaking URL
+        temp_vault = SyntheticVaultServer(vault_key, vault_sec)
+        iso = DaemonInstance(
+            CTX["bin_path"],
+            vault_url=temp_vault.url(),
+            vault_api_key=vault_key,
+            vault_signing_secret=vault_sec,
+        )
+        vault_closed = False
+        try:
+            iso.start(wait_ready=True)
+            iso_master = iso.client()
+            link = iso_master.json(
+                "POST",
+                "/api/links",
+                {
+                    "group_name": "Main_Whitelist",
+                    "welcome_message": "Hidden when vault down",
+                    "allow_private_ips": True,
+                    "max_uses": 1,
+                },
+                expected_status=201,
+            )
+            link_token = link["token"]
+            dead_port = str(temp_vault.port)
+            # Shut down upstream Vault so subsequent submission hits transport connection-refused
+            temp_vault.close()
+            vault_closed = True
+
+            st_sub, _, body_sub = _http_call(
+                "POST",
+                f"{iso.base_url}/public/links/{link_token}/submit",
+                json_body={"visitor_name": "Vault Down Visitor"},
+                headers={"X-Forwarded-For": "10.44.55.66"},
+            )
+            text_sub = body_sub.decode("utf-8", "replace")
+            self.assertEqual(st_sub, 502, f"Expected 502 from public submit, got {st_sub}: {text_sub}")
+            self.assertNotIn(dead_port, text_sub, f"VAULT_BASE_URL port leaked in public submit 502: {text_sub}")
+            self.assertNotIn("127.0.0.1", text_sub, f"VAULT_BASE_URL host leaked in public submit 502: {text_sub}")
+            self.assertNotIn("http://", text_sub, f"VAULT_BASE_URL scheme leaked in public submit 502: {text_sub}")
+
+            # Usage reservation must be rolled back on Vault failure
+            pub_s, _, pub_b = _http_call("GET", f"{iso.base_url}/public/links/{link_token}")
+            self.assertEqual(pub_s, 200)
+            self.assertEqual(json.loads(pub_b.decode("utf-8"))["remaining_uses"], 1)
+        finally:
+            if not vault_closed:
+                temp_vault.close()
+            iso.stop(cleanup=True)

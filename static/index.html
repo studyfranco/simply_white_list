@@ -8,12 +8,12 @@
     <link rel="stylesheet" href="static/style.css">
 </head>
 <body>
-    <div id="toast-container" class="toast-container"></div>
+    <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
 
     <div id="login-screen" class="login-screen">
         <div class="login-card">
             <div class="logo">
-                <div class="logo-icon"></div>
+                <div class="logo-icon" aria-hidden="true"></div>
                 <h1>Simply White List</h1>
             </div>
             <h2>Firewall Access Links</h2>
@@ -38,17 +38,17 @@
                         if it forwards <code>/whitelist/api/links</code>, set <code>/whitelist</code>). Requests always follow this page's path.
                     </small>
                 </div>
-                <div id="login-error" class="message error hidden"></div>
+                <div id="login-error" class="message error hidden" role="alert" aria-live="assertive"></div>
                 <button type="submit" id="login-submit-btn" class="btn btn-primary">Unlock Dashboard</button>
             </form>
         </div>
     </div>
 
-    <div id="app-container" class="container hidden">
+    <div id="app-container" class="container hidden" aria-hidden="true">
         <div id="top-bar" class="top-bar">
             <header class="header">
                 <div class="logo">
-                    <div class="logo-icon"></div>
+                    <div class="logo-icon" aria-hidden="true"></div>
                     <h1>Simply White List</h1>
                 </div>
                 <div id="header-actions" class="header-actions">
@@ -58,17 +58,17 @@
                 </div>
             </header>
 
-            <nav class="tab-nav" role="tablist">
-                <button type="button" class="tab-btn active" data-tab="links" role="tab" aria-selected="true">Whitelist Links</button>
-                <button type="button" id="tab-btn-grants" class="tab-btn hidden" data-tab="grants" role="tab" aria-selected="false">Vault Expirations</button>
-                <button type="button" id="tab-btn-keys" class="tab-btn hidden" data-tab="keys" role="tab" aria-selected="false">API Keys &amp; Permissions</button>
-                <button type="button" id="tab-btn-audit" class="tab-btn hidden" data-tab="audit" role="tab" aria-selected="false">Audit Logs</button>
-                <button type="button" id="tab-btn-settings" class="tab-btn hidden" data-tab="settings" role="tab" aria-selected="false">System Settings</button>
+            <nav class="tab-nav" role="tablist" aria-label="Dashboard sections">
+                <button type="button" id="tab-btn-links" class="tab-btn active" data-tab="links" role="tab" aria-selected="true" aria-controls="tab-links">Whitelist Links</button>
+                <button type="button" id="tab-btn-grants" class="tab-btn hidden" data-tab="grants" role="tab" aria-selected="false" aria-controls="tab-grants">Vault Expirations</button>
+                <button type="button" id="tab-btn-keys" class="tab-btn hidden" data-tab="keys" role="tab" aria-selected="false" aria-controls="tab-keys">API Keys &amp; Permissions</button>
+                <button type="button" id="tab-btn-audit" class="tab-btn hidden" data-tab="audit" role="tab" aria-selected="false" aria-controls="tab-audit">Audit Logs</button>
+                <button type="button" id="tab-btn-settings" class="tab-btn hidden" data-tab="settings" role="tab" aria-selected="false" aria-controls="tab-settings">System Settings</button>
             </nav>
         </div>
 
         <!-- Links Tab -->
-        <section id="tab-links" class="tab-panel active">
+        <section id="tab-links" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-links">
             <div class="card">
                 <div class="list-header">
                     <h2>Whitelist Links</h2>
@@ -91,7 +91,7 @@
                             <button type="button" id="dismiss-created-link-btn" class="btn btn-secondary btn-sm">Dismiss</button>
                         </div>
                     </div>
-                    <input id="created-link-url-input" type="text" class="input-field font-mono mt-2" readonly>
+                    <input id="created-link-url-input" type="text" class="input-field font-mono mt-2" aria-label="Shareable whitelist link URL" readonly>
                 </div>
                 <div class="table-container">
                     <table class="data-table">
@@ -114,7 +114,7 @@
         </section>
 
         <!-- Vault Expirations Tab (Master Only) -->
-        <section id="tab-grants" class="tab-panel">
+        <section id="tab-grants" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-grants" aria-hidden="true">
             <div class="card">
                 <div class="list-header">
                     <div>
@@ -148,7 +148,7 @@
         </section>
 
         <!-- API Keys & Permissions Tab (Master Only) -->
-        <section id="tab-keys" class="tab-panel">
+        <section id="tab-keys" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-keys" aria-hidden="true">
             <div class="card admin-section" id="keys-card">
                 <div class="list-header">
                     <div>
@@ -166,7 +166,7 @@
                     <table class="data-table">
                         <thead>
                             <tr>
-                                <th class="col-checkbox"><input type="checkbox" id="select-all-keys" title="Select all"></th>
+                                <th class="col-checkbox"><input type="checkbox" id="select-all-keys" title="Select all" aria-label="Select all Daughter API keys"></th>
                                 <th>Name</th>
                                 <th>Prefix</th>
                                 <th>Tier</th>
@@ -184,7 +184,7 @@
         </section>
 
         <!-- Audit Logs Tab (Master Only) -->
-        <section id="tab-audit" class="tab-panel">
+        <section id="tab-audit" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-audit" aria-hidden="true">
             <div class="card audit-section" id="audit-card">
                 <div class="list-header">
                     <div>
@@ -193,8 +193,8 @@
                     </div>
                 </div>
                 <div class="filters mb-4">
-                    <input type="text" id="audit-search-filter" class="input-field" placeholder="Search details, target, API key, IP...">
-                    <input type="text" id="audit-action-filter" class="input-field font-mono" list="audit-action-options" placeholder="Filter by action...">
+                    <input type="text" id="audit-search-filter" class="input-field" aria-label="Search audit logs" placeholder="Search details, target, API key, IP...">
+                    <input type="text" id="audit-action-filter" class="input-field font-mono" list="audit-action-options" aria-label="Filter audit logs by action" placeholder="Filter by action...">
                     <datalist id="audit-action-options">
                         <option value="KEY_CREATE"></option>
                         <option value="KEY_UPDATE"></option>
@@ -211,22 +211,22 @@
                         <option value="GRANT_MANUAL_REVOKE"></option>
                         <option value="GRANT_EXPIRED_CLEANUP"></option>
                     </datalist>
-                    <input type="text" id="audit-ip-filter" class="input-field font-mono" placeholder="Filter by client IP...">
-                    <input type="text" id="audit-key-filter" class="input-field" placeholder="Filter by API key (name, prefix, UUID)...">
-                    <input type="datetime-local" id="audit-since-filter" class="input-field" title="Since (inclusive)">
-                    <input type="datetime-local" id="audit-until-filter" class="input-field" title="Until (inclusive)">
-                    <button type="button" id="audit-search-btn" class="btn btn-icon" title="Search (or press Enter)">&#128269;</button>
+                    <input type="text" id="audit-ip-filter" class="input-field font-mono" aria-label="Filter audit logs by client IP" placeholder="Filter by client IP...">
+                    <input type="text" id="audit-key-filter" class="input-field" aria-label="Filter audit logs by API key" placeholder="Filter by API key (name, prefix, UUID)...">
+                    <input type="datetime-local" id="audit-since-filter" class="input-field" title="Since (inclusive)" aria-label="Audit logs since timestamp (inclusive)">
+                    <input type="datetime-local" id="audit-until-filter" class="input-field" title="Until (inclusive)" aria-label="Audit logs until timestamp (inclusive)">
+                    <button type="button" id="audit-search-btn" class="btn btn-icon" title="Search (or press Enter)" aria-label="Search audit logs">&#128269;</button>
                     <button type="button" id="audit-clear-btn" class="btn btn-secondary btn-sm">Clear</button>
                 </div>
                 <div class="table-container">
                     <table class="data-table data-table-fixed">
                         <colgroup>
-                            <col style="width: 11.5rem">
-                            <col style="width: 12rem">
-                            <col style="width: 8.5rem">
-                            <col style="width: 13.5rem">
-                            <col style="width: 20%">
-                            <col style="width: auto">
+                            <col class="col-audit-time">
+                            <col class="col-audit-key">
+                            <col class="col-audit-ip">
+                            <col class="col-audit-action">
+                            <col class="col-audit-target">
+                            <col class="col-audit-details">
                         </colgroup>
                         <thead>
                             <tr>
@@ -246,12 +246,12 @@
                     <span id="audit-page-info" class="text-muted text-sm"></span>
                     <button type="button" id="audit-next-btn" class="btn btn-icon" disabled>Next &raquo;</button>
                 </div>
-                <div id="audit-error" class="message error hidden"></div>
+                <div id="audit-error" class="message error hidden" role="alert" aria-live="assertive"></div>
             </div>
         </section>
 
         <!-- System Settings Tab (Master Only) -->
-        <section id="tab-settings" class="tab-panel">
+        <section id="tab-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-settings" aria-hidden="true">
             <div class="card admin-section">
                 <div class="list-header">
                     <div>
@@ -265,7 +265,7 @@
     </div>
 
     <!-- Create Whitelist Link Modal -->
-    <div id="create-link-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="create-link-modal-title">
+    <div id="create-link-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="create-link-modal-title" aria-hidden="true">
         <div class="modal-card modal-card-form card">
             <div class="modal-header">
                 <h3 id="create-link-modal-title">Create Whitelist Link</h3>
@@ -303,6 +303,7 @@
                     <label for="link-welcome-input">Welcome Message (revealed only after visitor IP registration) <span class="required-marker">*</span></label>
                     <textarea id="link-welcome-input" class="textarea-field" maxlength="2000" placeholder="Welcome! Your IP has been whitelisted. Connect to vpn.example.com:51820..." required></textarea>
                 </div>
+                <div id="link-form-error" class="message error hidden" role="alert" aria-live="assertive"></div>
                 <div class="modal-actions">
                     <button type="button" id="cancel-create-link-btn" class="btn btn-cancel">Cancel</button>
                     <button type="submit" id="create-link-btn" class="btn btn-primary">Generate Link</button>
@@ -311,7 +312,7 @@
         </div>
     </div>
 
-    <div id="link-details-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="link-details-title">
+    <div id="link-details-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="link-details-title" aria-hidden="true">
         <div class="modal-card modal-card-form card">
             <div class="modal-header">
                 <h2 id="link-details-title">Link Details &amp; Visitor History</h2>
@@ -319,7 +320,7 @@
             </div>
             <div id="link-details-summary" class="kv-grid mb-4"></div>
             <div class="copy-row mb-4">
-                <input id="modal-link-url-input" type="text" class="input-field font-mono" readonly>
+                <input id="modal-link-url-input" type="text" class="input-field font-mono" aria-label="Whitelist link shareable URL" readonly>
                 <button type="button" id="copy-modal-link-btn" class="btn btn-secondary btn-sm">Copy URL</button>
             </div>
             <h3>Recorded Submissions</h3>
@@ -345,7 +346,7 @@
     </div>
 
     <!-- Unified Create / Edit API Key Modal (mirrors simply_ip_exporter / simply_ip_sync) -->
-    <div id="create-key-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="create-key-modal-title">
+    <div id="create-key-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="create-key-modal-title" aria-hidden="true">
         <div class="modal-card modal-card-form card">
             <div class="modal-header">
                 <h3 id="create-key-modal-title">Create API Key</h3>
@@ -369,19 +370,19 @@
                 <div class="form-group" id="kf-groups-section">
                     <label id="kf-groups-label">Allowed Vault Whitelist Groups</label>
                     <div id="kf-groups-list" class="permissions-grid mt-2 mb-4"></div>
-                    <div id="kf-groups-error" class="message error hidden"></div>
+                    <div id="kf-groups-error" class="message error hidden" role="alert" aria-live="assertive"></div>
                 </div>
                 <div class="form-actions mt-4">
                     <button type="submit" id="kf-submit-btn" class="btn btn-primary">Create Key</button>
                     <button type="button" id="cancel-create-key-btn" class="btn btn-cancel">Cancel</button>
                 </div>
-                <div id="key-form-error" class="message error hidden"></div>
+                <div id="key-form-error" class="message error hidden" role="alert" aria-live="assertive"></div>
             </form>
         </div>
     </div>
 
     <!-- Unified Delete Key Reassign Modal (handles 409 conflict when key owns links) -->
-    <div id="delete-key-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="delete-key-modal-title">
+    <div id="delete-key-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="delete-key-modal-title" aria-hidden="true">
         <div class="modal-card modal-card-form card">
             <div class="modal-header">
                 <h3 id="delete-key-modal-title">Reassign Owned Links &amp; Delete Key</h3>
@@ -394,7 +395,7 @@
                     <label for="reassign-owner-select">Transfer Ownership To</label>
                     <select id="reassign-owner-select" class="select-field" required></select>
                 </div>
-                <div id="delete-key-error" class="message error hidden mb-4"></div>
+                <div id="delete-key-error" class="message error hidden mb-4" role="alert" aria-live="assertive"></div>
                 <div class="modal-actions mt-4">
                     <button type="button" id="cancel-delete-key-btn" class="btn btn-cancel">Cancel</button>
                     <button type="submit" class="btn btn-danger">Transfer &amp; Delete Key</button>
@@ -404,7 +405,7 @@
     </div>
 
     <!-- Unified Credential Reveal Modal (Creation, Key Rotation, Secret Rotation — matches simply_ip_sync / simply_ip_exporter) -->
-    <div id="secret-reveal-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="secret-reveal-title">
+    <div id="secret-reveal-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="secret-reveal-title" aria-hidden="true">
         <div class="modal-card card">
             <h3 id="secret-reveal-title">API Key Created</h3>
             <p class="subtitle">Copy both values now — the signing secret cannot be retrieved or displayed again.</p>
@@ -431,7 +432,7 @@
     </div>
 
     <!-- Custom Confirmation Modal (replaces native window.confirm()) -->
-    <div id="confirm-modal" class="modal-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-modal-title" aria-describedby="confirm-modal-message">
+    <div id="confirm-modal" class="modal-overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-modal-title" aria-describedby="confirm-modal-message" aria-hidden="true">
         <div class="modal-card card">
             <h3 id="confirm-modal-title">Are you sure?</h3>
             <p id="confirm-modal-message" class="subtitle"></p>

@@ -6,8 +6,7 @@ use std::time::Duration as StdDuration;
 
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, SqliteTransactionMode, TransactionOptions,
-    TransactionTrait,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 use serde::Serialize;
 use time::{Duration, OffsetDateTime, Time, UtcOffset};
@@ -16,11 +15,12 @@ use uuid::Uuid;
 
 use crate::api::audit::{AuditActor, create_audit_log};
 use crate::entities::{audit_log, whitelist_grant};
-use crate::error::{AppError, is_transient_lock_error};
+use crate::error::{
+    AppError, DEFAULT_LOCK_RETRY_ATTEMPTS, begin_immediate_tx, retry_on_transient_lock,
+};
 use crate::state::AppState;
 
 const AUDIT_PURGE_BATCH_SIZE: u64 = 500;
-const LOCK_RETRY_ATTEMPTS: usize = 3;
 
 /// Summary returned after running a whitelist expiration cleanup sweep.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -223,39 +223,20 @@ pub async fn sync_grant_expiration(
     vault_group_name: &str,
     expires_at: Option<OffsetDateTime>,
 ) -> Result<(), AppError> {
-    let mut attempt = 0usize;
-    loop {
-        attempt += 1;
-        let result: Result<(), DbErr> = async {
-            let txn = db
-                .begin_with_options(TransactionOptions {
-                    sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-                    ..Default::default()
-                })
-                .await?;
-            sync_grant_expiration_with_conn(
-                &txn,
-                target_address,
-                vault_group_id,
-                vault_group_name,
-                expires_at,
-            )
-            .await?;
-            txn.commit().await
-        }
-        .await;
-
-        match result {
-            Ok(()) => return Ok(()),
-            Err(err) if is_transient_lock_error(&err) && attempt < LOCK_RETRY_ATTEMPTS => {
-                tokio::time::sleep(StdDuration::from_millis(
-                    50 * u64::try_from(attempt).unwrap_or(1),
-                ))
-                .await;
-            }
-            Err(err) => return Err(AppError::Database(err)),
-        }
-    }
+    retry_on_transient_lock(DEFAULT_LOCK_RETRY_ATTEMPTS, || async {
+        let txn = begin_immediate_tx(db).await?;
+        sync_grant_expiration_with_conn(
+            &txn,
+            target_address,
+            vault_group_id,
+            vault_group_name,
+            expires_at,
+        )
+        .await?;
+        txn.commit().await
+    })
+    .await
+    .map_err(AppError::Database)
 }
 
 /// Purges aged `audit_logs` rows older than `retention_days` in bounded index-driven chunks so
@@ -299,12 +280,7 @@ pub async fn purge_expired_audit_logs(
         }
 
         let batch_len = u64::try_from(batch_ids.len()).unwrap_or(AUDIT_PURGE_BATCH_SIZE);
-        let txn = db
-            .begin_with_options(TransactionOptions {
-                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-                ..Default::default()
-            })
-            .await?;
+        let txn = begin_immediate_tx(db).await?;
         let res = audit_log::Entity::delete_many()
             .filter(audit_log::Column::Id.is_in(batch_ids))
             .exec(&txn)

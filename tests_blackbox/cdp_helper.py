@@ -20,6 +20,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -147,10 +148,11 @@ class WebSocketClient:
                 return b"".join(fragments).decode("utf-8")
 
     def close(self) -> None:
-        try:
-            self._sock.close()
-        except OSError:
-            pass
+        if self._sock.fileno() != -1:
+            try:
+                self._sock.close()
+            except OSError as exc:
+                sys.stderr.write(f"[cdp_helper] WebSocket close failed: {exc}\n")
 
 
 class CDPPage:
@@ -161,6 +163,8 @@ class CDPPage:
         self._msg_id = 0
         self.console_errors: list[str] = []
         self.page_errors: list[str] = []
+        self.network_requests: list[str] = []
+        self.network_failures: list[str] = []
 
     def _record_event(self, msg: dict[str, Any]) -> None:
         method = msg.get("method")
@@ -184,6 +188,20 @@ class CDPPage:
                 self.console_errors.append(
                     f"[{entry.get('source', 'log')}] {entry.get('text', '')}"
                 )
+        elif method == "Network.requestWillBeSent":
+            url = params.get("request", {}).get("url")
+            if url:
+                self.network_requests.append(url)
+        elif method == "Network.loadingFailed":
+            err_text = params.get("errorText", "loadingFailed")
+            req_type = params.get("type", "")
+            self.network_failures.append(f"{req_type}: {err_text}".strip(": "))
+        elif method == "Network.responseReceived":
+            resp = params.get("response", {})
+            status = int(resp.get("status", 0) or 0)
+            url = resp.get("url", "")
+            if status >= 400:
+                self.network_failures.append(f"HTTP {status} {url}")
 
     def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
         self._msg_id += 1
@@ -275,11 +293,14 @@ class HeadlessChromium:
             self.chromium_bin,
             "--headless",
             "--disable-gpu",
+            "--disable-dev-shm-usage",
             "--remote-debugging-port=0",
             f"--user-data-dir={self.user_data_dir}",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-networking",
+            "--no-proxy-server",
+            "--password-store=basic",
             "about:blank",
         ]
         if os.environ.get("CHROMIUM_NO_SANDBOX") == "1" or (hasattr(os, "geteuid") and os.geteuid() == 0):
@@ -317,6 +338,7 @@ class HeadlessChromium:
         self.page.call("Page.enable")
         self.page.call("Runtime.enable")
         self.page.call("Log.enable")
+        self.page.call("Network.enable")
         return self.page
 
     def __exit__(self, *_: Any) -> None:
@@ -329,4 +351,6 @@ class HeadlessChromium:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
+            if self.proc.stdout is not None:
+                self.proc.stdout.close()
         shutil.rmtree(self.user_data_dir, ignore_errors=True)

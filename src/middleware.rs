@@ -61,23 +61,17 @@ pub fn resolve_client_ip(
         return canonical_peer;
     }
 
-    let mut xff_candidates = Vec::new();
-    for header_val in headers.get_all("x-forwarded-for") {
+    for header_val in headers.get_all("x-forwarded-for").iter().rev() {
         if let Ok(text) = header_val.to_str() {
-            for token in text.split(',') {
+            for token in text.rsplit(',') {
                 if let Ok(ip) = token.trim().parse::<IpAddr>() {
-                    xff_candidates.push(ip.to_canonical());
+                    let candidate = ip.to_canonical();
+                    if !trusted_proxies.iter().any(|net| net.contains(&candidate)) {
+                        return candidate;
+                    }
                 }
             }
         }
-    }
-
-    if let Some(&client) = xff_candidates
-        .iter()
-        .rev()
-        .find(|&&candidate| !trusted_proxies.iter().any(|net| net.contains(&candidate)))
-    {
-        return client;
     }
 
     if let Some(real_ip) = headers
@@ -197,7 +191,7 @@ pub async fn auth_middleware(
         ));
     };
 
-    if !state.replay_guard.check_and_record(key.id, &digest) {
+    if !state.replay_guard.check_and_record(key.id, digest) {
         return Err(AppError::Unauthorized(
             "Replayed request signature rejected".to_owned(),
         ));
@@ -217,7 +211,7 @@ pub async fn auth_middleware(
     let rebuilt_req = Request::from_parts(parts, Body::from(body_bytes));
     let res = next.run(rebuilt_req).await;
     if res.status().is_server_error() {
-        state.replay_guard.unrecord(key_id, &digest);
+        state.replay_guard.unrecord(key_id, digest);
     }
 
     Ok(res)

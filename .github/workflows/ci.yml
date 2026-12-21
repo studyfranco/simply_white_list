@@ -46,8 +46,8 @@ jobs:
           [ -f Cargo.lock ] || cargo generate-lockfile --quiet
           cargo audit --deny warnings
 
-      - name: Verify black-box Python syntax
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py
+      - name: Verify black-box Python syntax (API & UI)
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py tests_blackbox/test_ui_blackbox.py
 
       - name: Verify requirement traceability
         run: ./scripts/verify_req_traceability.sh
@@ -111,7 +111,7 @@ jobs:
       - name: Build binary
         run: cargo build
 
-      - name: Run black-box acceptance suite
+      - name: Run black-box acceptance suite (including test_ui_blackbox.py)
         env:
           CHROMIUM_BIN: ${{ steps.chrome.outputs.chrome-path }}
           CHROMIUM_NO_SANDBOX: "1"

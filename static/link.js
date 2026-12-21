@@ -5,7 +5,14 @@
 
     const pathname = window.location.pathname || '';
     const tokenMatch = pathname.match(/\/l\/([^/]+)\/?$/);
-    const token = tokenMatch ? decodeURIComponent(tokenMatch[1]) : '';
+    let token = '';
+    if (tokenMatch) {
+        try {
+            token = decodeURIComponent(tokenMatch[1]);
+        } catch {
+            token = '';
+        }
+    }
     const mountBase = pathname.replace(/\/l\/[^/]+\/?$/, '').replace(/\/+$/, '');
 
     const probeState = {
@@ -77,6 +84,7 @@
     async function initializePage() {
         if (!token) {
             el('link-loading').classList.add('hidden');
+            el('link-form-section').classList.add('hidden');
             el('link-unavailable').textContent = 'Invalid whitelist link URL.';
             el('link-unavailable').classList.remove('hidden');
             return;
@@ -90,18 +98,23 @@
             el('link-loading').classList.add('hidden');
 
             if (!resp.ok) {
+                el('link-form-section').classList.add('hidden');
                 el('link-unavailable').textContent = info.error || 'This whitelist link was not found.';
                 el('link-unavailable').classList.remove('hidden');
                 return;
             }
 
             if (!info.active) {
+                el('link-form-section').classList.add('hidden');
                 el('link-unavailable').textContent = unavailableMessage(info.status);
                 el('link-unavailable').classList.remove('hidden');
                 return;
             }
 
             el('link-form-section').classList.remove('hidden');
+            if (document.activeElement === document.body) {
+                el('visitor-name-input').focus();
+            }
 
             const [v4Res, v6Res] = await Promise.all([
                 runProbe(info.ipv4_probe_url, 'v4', el('probe-v4-status')),
@@ -121,6 +134,7 @@
             }
         } catch {
             el('link-loading').classList.add('hidden');
+            el('link-form-section').classList.add('hidden');
             el('link-unavailable').textContent = 'Unable to contact whitelist server.';
             el('link-unavailable').classList.remove('hidden');
         }
@@ -129,6 +143,13 @@
     el('visitor-submit-form').addEventListener('submit', async (ev) => {
         ev.preventDefault();
         el('submit-error').classList.add('hidden');
+        const visitorName = el('visitor-name-input').value.trim();
+        if (!visitorName) {
+            el('submit-error').textContent = 'Please enter your name or device label.';
+            el('submit-error').classList.remove('hidden');
+            el('visitor-name-input').focus();
+            return;
+        }
         const submitBtn = el('submit-btn');
         const defaultBtnLabel = submitBtn.dataset.defaultLabel || submitBtn.textContent;
         submitBtn.dataset.defaultLabel = defaultBtnLabel;
@@ -140,7 +161,7 @@
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    visitor_name: el('visitor-name-input').value,
+                    visitor_name: visitorName,
                     v4_proof_token: probeState.v4ProofToken,
                     v6_proof_token: probeState.v6ProofToken
                 })
@@ -149,7 +170,12 @@
             if (!resp.ok) {
                 el('submit-error').textContent = data.error || `Registration failed (HTTP ${resp.status})`;
                 el('submit-error').classList.remove('hidden');
-                if (probeState.v4ProofToken || probeState.v6ProofToken) {
+                if (
+                    probeState.v4ProofToken ||
+                    probeState.v6ProofToken ||
+                    resp.status === 410 ||
+                    resp.status === 404
+                ) {
                     await initializePage().catch(() => {});
                 }
                 submitBtn.disabled = false;

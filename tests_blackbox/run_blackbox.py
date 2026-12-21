@@ -121,9 +121,11 @@ class SyntheticVaultServer:
 
             def _send_json(self, status: int, obj: Any) -> None:
                 data = json.dumps(obj).encode("utf-8")
+                self.close_connection = True
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -200,11 +202,29 @@ class SyntheticVaultServer:
 class CanonicalClient:
     """CANONICAL_V1 HMAC-SHA256 HTTP client using urllib.request."""
 
+    _cursor_lock = threading.Lock()
+    _shared_cursors: dict[tuple[str, str], int] = {}
+    _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
     def __init__(self, base_url: str, api_key: str, signing_secret: str) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.signing_secret = signing_secret
-        self._ts_cursor = int(time.time()) - 100
+
+    @classmethod
+    def _next_timestamp(cls, base_url: str, api_key: str) -> str:
+        key = (base_url.rstrip("/"), api_key)
+        now = int(time.time())
+        with cls._cursor_lock:
+            prev = cls._shared_cursors.get(key)
+            floor_ts = now - 250
+            nxt = floor_ts if prev is None else max(prev + 1, floor_ts)
+            if nxt > now + 250:
+                raise RuntimeError(
+                    f"CanonicalClient timestamp cursor exceeded +/-250s ReplayGuard window for {key[0]}"
+                )
+            cls._shared_cursors[key] = nxt
+            return str(nxt)
 
     def sign_headers(
         self,
@@ -215,8 +235,7 @@ class CanonicalClient:
         timestamp: str | None = None,
     ) -> dict[str, str]:
         if timestamp is None:
-            self._ts_cursor += 1
-            ts = str(self._ts_cursor)
+            ts = self._next_timestamp(self.base_url, self.api_key)
         else:
             ts = timestamp
         msg = f"{method.upper()}\n{target_uri}\n{ts}\n".encode("utf-8") + raw_body
@@ -264,7 +283,7 @@ class CanonicalClient:
             headers=headers,
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with self._opener.open(req, timeout=20) as resp:
                 return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
         except urllib.error.HTTPError as err:
             return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
@@ -314,6 +333,7 @@ class DaemonInstance:
         self.master_signing_secret = hashlib.sha256(b"blackbox-wl-master-sec").hexdigest()
         self.extra_env = extra_env or {}
         self.proc: subprocess.Popen[str] | None = None
+        self._drain_thread: threading.Thread | None = None
         self.port: int | None = None
         self.base_url: str = ""
         self.logs: list[str] = []
@@ -376,19 +396,22 @@ class DaemonInstance:
             for ln in self.proc.stdout:
                 self.logs.append(ln)
 
-        threading.Thread(target=_drain, daemon=True).start()
+        self._drain_thread = threading.Thread(target=_drain, daemon=True)
+        self._drain_thread.start()
 
         if wait_ready:
             ready_deadline = time.monotonic() + 10.0
+            last_ready_err: Exception | None = None
             while time.monotonic() < ready_deadline:
                 try:
-                    with urllib.request.urlopen(f"{self.base_url}/ready", timeout=2) as resp:
+                    with CanonicalClient._opener.open(f"{self.base_url}/ready", timeout=2) as resp:
                         if resp.status == 200:
                             break
-                except Exception:
+                except (urllib.error.URLError, OSError) as exc:
+                    last_ready_err = exc
                     time.sleep(0.05)
             else:
-                raise RuntimeError("Daemon /ready did not return 200")
+                raise RuntimeError(f"Daemon /ready did not return 200: {last_ready_err}")
 
     def client(self) -> CanonicalClient:
         return CanonicalClient(self.base_url, self.master_api_key, self.master_signing_secret)
@@ -401,6 +424,11 @@ class DaemonInstance:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
+            if self._drain_thread is not None:
+                self._drain_thread.join(timeout=2)
+                self._drain_thread = None
+            if self.proc.stdout is not None:
+                self.proc.stdout.close()
             self.proc = None
         if cleanup and self._owns_workdir:
             shutil.rmtree(self.workdir, ignore_errors=True)

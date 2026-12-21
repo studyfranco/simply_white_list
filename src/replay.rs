@@ -19,16 +19,17 @@ const PRUNE_INTERVAL_DIVISOR: u32 = 4;
 const CAPACITY_BACKOFF_DIVISOR: u32 = 16;
 const MAX_TRACKED_SIGNATURES: usize = 100_000;
 
-#[derive(PartialEq, Eq, Hash, Clone, Debug)]
+#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
 struct SignatureId {
     key_id: Uuid,
-    digest: Vec<u8>,
+    digest: [u8; 32],
 }
 
 #[derive(Debug)]
-struct PruneSchedule {
-    next: Instant,
-    next_capacity: Instant,
+struct ReplayState {
+    seen: HashMap<SignatureId, Instant>,
+    next_prune: Instant,
+    next_capacity_prune: Instant,
 }
 
 /// Process-wide anti-replay guard rejecting duplicate `(key_id, digest)` pairs within the replay
@@ -39,8 +40,7 @@ struct PruneSchedule {
 /// entries are never flushed on saturation (`clear()` is never called).
 #[derive(Debug)]
 pub struct ReplayGuard {
-    seen: Mutex<HashMap<SignatureId, Instant>>,
-    schedule: Mutex<PruneSchedule>,
+    state: Mutex<ReplayState>,
     window: Duration,
     prune_interval: Duration,
     capacity_backoff: Duration,
@@ -64,10 +64,10 @@ impl ReplayGuard {
         let capacity_backoff = (window / CAPACITY_BACKOFF_DIVISOR).max(Duration::from_millis(1));
         let now = Instant::now();
         Self {
-            seen: Mutex::new(HashMap::new()),
-            schedule: Mutex::new(PruneSchedule {
-                next: now + prune_interval,
-                next_capacity: now,
+            state: Mutex::new(ReplayState {
+                seen: HashMap::new(),
+                next_prune: now + prune_interval,
+                next_capacity_prune: now,
             }),
             window,
             prune_interval,
@@ -80,25 +80,21 @@ impl ReplayGuard {
     ///
     /// Returns `true` on first use within the window and `false` if replayed (or if the internal
     /// lock was poisoned — failing closed).
-    pub fn check_and_record(&self, key_id: Uuid, digest: &[u8]) -> bool {
+    pub fn check_and_record(&self, key_id: Uuid, digest: [u8; 32]) -> bool {
         let now = Instant::now();
-        self.prune_if_due(now);
-
-        let Ok(mut seen) = self.seen.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             tracing::error!(
                 "ReplayGuard mutex poisoned; failing closed and rejecting request authentication"
             );
             return false;
         };
+        self.prune_if_due(&mut state, now);
 
-        let id = SignatureId {
-            key_id,
-            digest: digest.to_vec(),
-        };
-        match seen.get(&id) {
+        let id = SignatureId { key_id, digest };
+        match state.seen.get(&id) {
             Some(expires_at) if *expires_at > now => false,
             _ => {
-                seen.insert(id, now + self.window);
+                state.seen.insert(id, now + self.window);
                 true
             }
         }
@@ -106,42 +102,29 @@ impl ReplayGuard {
 
     /// Removes a recorded `(key_id, digest)` so callers receiving a transient `5xx` (such as `503`
     /// SQLite busy/pool timeout) can safely retry the identical signed request.
-    pub fn unrecord(&self, key_id: Uuid, digest: &[u8]) {
-        if let Ok(mut seen) = self.seen.lock() {
-            let id = SignatureId {
-                key_id,
-                digest: digest.to_vec(),
-            };
-            seen.remove(&id);
+    pub fn unrecord(&self, key_id: Uuid, digest: [u8; 32]) {
+        if let Ok(mut state) = self.state.lock() {
+            state.seen.remove(&SignatureId { key_id, digest });
         }
     }
 
-    fn prune_if_due(&self, now: Instant) {
-        let over_capacity = self.seen.lock().is_ok_and(|s| s.len() >= self.soft_ceiling);
-
-        {
-            let Ok(mut schedule) = self.schedule.lock() else {
-                return;
-            };
-            let routine_due = now >= schedule.next;
-            let capacity_due = over_capacity && now >= schedule.next_capacity;
-            if !routine_due && !capacity_due {
-                return;
-            }
-            schedule.next = now + self.prune_interval;
-            if capacity_due {
-                schedule.next_capacity = now + self.capacity_backoff;
-            }
+    fn prune_if_due(&self, state: &mut ReplayState, now: Instant) {
+        let routine_due = now >= state.next_prune;
+        let capacity_due =
+            state.seen.len() >= self.soft_ceiling && now >= state.next_capacity_prune;
+        if !routine_due && !capacity_due {
+            return;
+        }
+        state.next_prune = now + self.prune_interval;
+        if capacity_due {
+            state.next_capacity_prune = now + self.capacity_backoff;
         }
 
-        let Ok(mut seen) = self.seen.lock() else {
-            return;
-        };
-        seen.retain(|_, expires_at| *expires_at > now);
+        state.seen.retain(|_, expires_at| *expires_at > now);
 
-        if seen.len() >= self.soft_ceiling {
+        if state.seen.len() >= self.soft_ceiling {
             tracing::warn!(
-                tracked = seen.len(),
+                tracked = state.seen.len(),
                 ceiling = self.soft_ceiling,
                 "ReplayGuard exceeded soft capacity with live signatures; retaining all active entries rather than flushing"
             );
@@ -150,7 +133,7 @@ impl ReplayGuard {
 
     #[cfg(test)]
     fn tracked_count(&self) -> usize {
-        self.seen.lock().map_or(0, |s| s.len())
+        self.state.lock().map_or(0, |s| s.seen.len())
     }
 }
 
@@ -158,8 +141,8 @@ impl ReplayGuard {
 mod tests {
     use super::*;
 
-    fn sample_digest(byte: u8) -> Vec<u8> {
-        vec![byte; 32]
+    fn sample_digest(byte: u8) -> [u8; 32] {
+        [byte; 32]
     }
 
     #[tokio::test]
@@ -169,20 +152,20 @@ mod tests {
         let id = Uuid::new_v4();
         let digest = sample_digest(0xAB);
 
-        assert!(guard.check_and_record(id, &digest));
-        assert!(!guard.check_and_record(id, &digest));
+        assert!(guard.check_and_record(id, digest));
+        assert!(!guard.check_and_record(id, digest));
 
         // Still blocked past 300s (because default window is 600s = 2 * MAX_TIMESTAMP_SKEW_SECS)
         tokio::time::advance(Duration::from_secs(301)).await;
-        assert!(!guard.check_and_record(id, &digest));
+        assert!(!guard.check_and_record(id, digest));
 
         // Expires once past 600s
         tokio::time::advance(Duration::from_secs(300)).await;
-        assert!(guard.check_and_record(id, &digest));
+        assert!(guard.check_and_record(id, digest));
 
         // Unrecord restores retryability after 5xx
-        guard.unrecord(id, &digest);
-        assert!(guard.check_and_record(id, &digest));
+        guard.unrecord(id, digest);
+        assert!(guard.check_and_record(id, digest));
     }
 
     #[tokio::test]
@@ -190,17 +173,17 @@ mod tests {
         tokio::time::pause();
         let guard = ReplayGuard::new(600, 2);
         let id = Uuid::new_v4();
-        assert!(guard.check_and_record(id, &sample_digest(1)));
-        assert!(guard.check_and_record(id, &sample_digest(2)));
-        assert!(guard.check_and_record(id, &sample_digest(3)));
+        assert!(guard.check_and_record(id, sample_digest(1)));
+        assert!(guard.check_and_record(id, sample_digest(2)));
+        assert!(guard.check_and_record(id, sample_digest(3)));
 
         // Live entry 1 must NOT have been flushed even when soft_ceiling=2 was exceeded
-        assert!(!guard.check_and_record(id, &sample_digest(1)));
+        assert!(!guard.check_and_record(id, sample_digest(1)));
         assert_eq!(guard.tracked_count(), 3);
 
         // Once expired, routine sweep reclaims them
         tokio::time::advance(Duration::from_secs(601)).await;
-        assert!(guard.check_and_record(id, &sample_digest(1)));
+        assert!(guard.check_and_record(id, sample_digest(1)));
         assert_eq!(guard.tracked_count(), 1);
     }
 }

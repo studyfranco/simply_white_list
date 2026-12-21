@@ -260,12 +260,23 @@ pub fn check_key_canary(cipher: &SecretCipher, samples: &[&str]) -> Result<KeyCa
     }
 }
 
+/// Appends the lowercase hexadecimal SHA-256 digest of `bytes` directly into `out`.
+pub fn append_sha256_hex(bytes: &[u8], out: &mut String) {
+    let digest = Sha256::digest(bytes);
+    let mut buf = [0u8; 64];
+    if hex::encode_to_slice(digest, &mut buf).is_ok()
+        && let Ok(hex_str) = std::str::from_utf8(&buf)
+    {
+        out.push_str(hex_str);
+    }
+}
+
 /// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    let mut out = String::with_capacity(64);
+    append_sha256_hex(bytes, &mut out);
+    out
 }
 
 /// Generates a random API key token (`swl_<48 hex chars>`).
@@ -365,13 +376,14 @@ pub fn verify_canonical_v1(
     path_and_query: &str,
     timestamp: &str,
     body: &[u8],
-) -> Option<Vec<u8>> {
+) -> Option<[u8; 32]> {
     let hex_sig = provided_signature
         .trim()
         .strip_prefix(SIGNATURE_PREFIX)?
         .trim();
-    let sig_bytes = hex::decode(hex_sig).ok()?;
-    if sig_bytes.len() != 32 || signing_secret.is_empty() {
+    let mut sig_bytes = [0u8; 32];
+    hex::decode_to_slice(hex_sig, &mut sig_bytes).ok()?;
+    if signing_secret.is_empty() {
         return None;
     }
 

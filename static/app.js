@@ -6,11 +6,39 @@
     const STORAGE_KEY_API = 'swl_api_key';
     const STORAGE_KEY_SECRET = 'swl_signing_secret';
     const STORAGE_KEY_BASE = 'swl_api_base';
+    const STORAGE_KEY_TS_GUARD = 'swl_ts_guard';
+
+    function safeStorageGet(storage, key) {
+        if (!storage) return null;
+        try {
+            return storage.getItem(key);
+        } catch {
+            return null;
+        }
+    }
+
+    function safeStorageSet(storage, key, value) {
+        if (!storage) return;
+        try {
+            storage.setItem(key, value);
+        } catch {
+            // Ignore blocked or quota-exhausted browser storage.
+        }
+    }
+
+    function safeStorageRemove(storage, key) {
+        if (!storage) return;
+        try {
+            storage.removeItem(key);
+        } catch {
+            // Ignore blocked browser storage.
+        }
+    }
 
     const state = {
-        apiKey: sessionStorage.getItem(STORAGE_KEY_API) || '',
-        signingSecret: sessionStorage.getItem(STORAGE_KEY_SECRET) || '',
-        apiBase: localStorage.getItem(STORAGE_KEY_BASE) || '',
+        apiKey: safeStorageGet(window.sessionStorage, STORAGE_KEY_API) || '',
+        signingSecret: safeStorageGet(window.sessionStorage, STORAGE_KEY_SECRET) || '',
+        apiBase: safeStorageGet(window.localStorage, STORAGE_KEY_BASE) || '',
         me: null,
         vaultGroups: [],
         allKeys: [],
@@ -165,18 +193,72 @@
     }
 
     const lastSignedAt = new Map();
+    let lastSignedHydrated = false;
+
+    function signatureScopeId(rawScope) {
+        const digest = sha256Bytes(new TextEncoder().encode(rawScope));
+        return Array.from(digest.slice(0, 12), (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function mergeStoredTimestamps(storage, wallNow) {
+        const raw = safeStorageGet(storage, STORAGE_KEY_TS_GUARD);
+        if (!raw) return;
+        try {
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') return;
+            const cutoff = wallNow - 600;
+            const maxAllowed = wallNow + 295;
+            Object.entries(parsed).forEach(([scopeId, ts]) => {
+                if (typeof ts === 'number' && Number.isFinite(ts) && ts >= cutoff && ts <= maxAllowed) {
+                    const prev = lastSignedAt.get(scopeId);
+                    if (prev === undefined || ts > prev) {
+                        lastSignedAt.set(scopeId, ts);
+                    }
+                }
+            });
+        } catch {
+            // Ignore malformed timestamp cache entries.
+        }
+    }
+
+    function pruneSignedTimestamps(wallNow) {
+        const cutoff = wallNow - 600;
+        for (const [scopeId, ts] of lastSignedAt.entries()) {
+            if (ts < cutoff) {
+                lastSignedAt.delete(scopeId);
+            }
+        }
+        while (lastSignedAt.size > 256) {
+            const oldest = lastSignedAt.keys().next().value;
+            if (oldest === undefined) break;
+            lastSignedAt.delete(oldest);
+        }
+    }
 
     function nextUniqueTimestamp(sigKey) {
-        let now = Math.floor(Date.now() / 1000);
-        const prev = lastSignedAt.get(sigKey);
-        if (prev !== undefined && now <= prev) {
-            now = prev + 1;
+        const wallNow = Math.floor(Date.now() / 1000);
+        if (!lastSignedHydrated) {
+            mergeStoredTimestamps(window.sessionStorage, wallNow);
+            mergeStoredTimestamps(window.localStorage, wallNow);
+            lastSignedHydrated = true;
+        } else {
+            mergeStoredTimestamps(window.localStorage, wallNow);
         }
-        if (lastSignedAt.size > 512) {
-            lastSignedAt.clear();
+
+        const scopeId = signatureScopeId(sigKey);
+        const prev = lastSignedAt.get(scopeId);
+        let ts = wallNow;
+        if (prev !== undefined && ts <= prev && prev < wallNow + 295) {
+            ts = prev + 1;
         }
-        lastSignedAt.set(sigKey, now);
-        return String(now);
+        lastSignedAt.delete(scopeId);
+        lastSignedAt.set(scopeId, ts);
+        pruneSignedTimestamps(wallNow);
+
+        const serialized = JSON.stringify(Object.fromEntries(lastSignedAt));
+        safeStorageSet(window.sessionStorage, STORAGE_KEY_TS_GUARD, serialized);
+        safeStorageSet(window.localStorage, STORAGE_KEY_TS_GUARD, serialized);
+        return String(ts);
     }
 
     async function apiFetch(apiPath, options = {}) {
@@ -184,7 +266,7 @@
         const rawBody = options.body !== undefined ? JSON.stringify(options.body) : '';
         const endpointPath = `/api${apiPath}`;
         const signTarget = `${signingBase()}${endpointPath}`;
-        const timestamp = nextUniqueTimestamp(`${state.apiKey}:${method}:${signTarget}:${rawBody}`);
+        const timestamp = nextUniqueTimestamp(`${state.apiKey}\n${method}\n${signTarget}\n${rawBody}`);
         const signature = await signCanonicalV1(method, signTarget, timestamp, rawBody);
 
         const headers = {
@@ -213,8 +295,11 @@
 
     function showToast(msg, isError = false) {
         const container = el('toast-container');
+        if (!container) return;
         const toast = document.createElement('div');
         toast.className = `toast ${isError ? 'toast-error' : 'toast-success'} visible`;
+        toast.setAttribute('role', isError ? 'alert' : 'status');
+        toast.setAttribute('aria-live', isError ? 'assertive' : 'polite');
         toast.textContent = msg;
         container.appendChild(toast);
         setTimeout(() => {
@@ -280,23 +365,94 @@
         node.classList.add('hidden');
     }
 
+    function renderEmptyTableRow(tbody, colSpan, message) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = colSpan;
+        td.className = 'table-empty';
+        td.textContent = message;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+    }
+
+    function renderKvGrid(container, entries, valueClass = 'kv-value') {
+        container.replaceChildren();
+        entries.forEach(([key, val]) => {
+            const item = document.createElement('div');
+            item.className = 'kv-item';
+            const ks = document.createElement('span');
+            ks.className = 'kv-key';
+            ks.textContent = key;
+            const vs = document.createElement('span');
+            vs.className = valueClass;
+            if (val instanceof Node) {
+                vs.appendChild(val);
+            } else {
+                vs.textContent = val;
+            }
+            item.append(ks, vs);
+            container.appendChild(item);
+        });
+    }
+
+    async function runConfirmedAction(confirmOpts, action) {
+        const ok = await showConfirmModal(confirmOpts);
+        if (!ok) return;
+        try {
+            await action();
+        } catch (err) {
+            showToast(err.message, true);
+        }
+    }
+
+    function makeActionButton(label, className, onClick) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = className;
+        btn.textContent = label;
+        btn.addEventListener('click', onClick);
+        return btn;
+    }
+
+    function makeConfirmedActionButton({ label, className = 'btn btn-danger btn-sm', confirm, action }) {
+        return makeActionButton(label, className, () => runConfirmedAction(confirm, action));
+    }
+
+    const modalTriggerFocus = new Map();
+
     function setModalVisible(id, visible) {
         const modal = el(id);
         if (!modal) return;
-        modal.classList.toggle('hidden', !visible);
-        if (!visible && id === 'create-link-modal' && modal.contains(document.activeElement)) {
-            el('btn-open-create-link').focus();
-        }
-        if (!visible && id === 'delete-key-modal') {
-            state.pendingDeleteKeyId = null;
+        if (visible) {
+            const active = document.activeElement;
+            if (active instanceof HTMLElement && !modal.contains(active)) {
+                modalTriggerFocus.set(id, active);
+            }
+            modal.classList.remove('hidden');
+            modal.removeAttribute('aria-hidden');
+        } else {
+            const hadFocus = modal.contains(document.activeElement);
+            modal.classList.add('hidden');
+            modal.setAttribute('aria-hidden', 'true');
+            if (hadFocus) {
+                const prev = modalTriggerFocus.get(id);
+                if (prev && prev.isConnected && typeof prev.focus === 'function') {
+                    prev.focus();
+                } else if (id === 'create-link-modal') {
+                    el('btn-open-create-link').focus();
+                }
+            }
+            modalTriggerFocus.delete(id);
+            if (id === 'delete-key-modal') {
+                state.pendingDeleteKeyId = null;
+            }
         }
     }
 
     let pendingConfirmResolve = null;
 
     function resolveConfirmModal(confirmed) {
-        const modal = el('confirm-modal');
-        if (modal) modal.classList.add('hidden');
+        setModalVisible('confirm-modal', false);
         const resolver = pendingConfirmResolve;
         pendingConfirmResolve = null;
         if (resolver) resolver(Boolean(confirmed));
@@ -326,7 +482,9 @@
             btn.setAttribute('aria-selected', String(active));
         });
         document.querySelectorAll('.tab-panel').forEach((panel) => {
-            panel.classList.toggle('active', panel.id === `tab-${tabName}`);
+            const active = panel.id === `tab-${tabName}`;
+            panel.classList.toggle('active', active);
+            panel.setAttribute('aria-hidden', String(!active));
         });
 
         if (tabName === 'links') loadLinks();
@@ -382,13 +540,7 @@
             const tbody = el('grants-table-body');
             tbody.innerHTML = '';
             if (!resp.grants.length) {
-                const tr = document.createElement('tr');
-                const td = document.createElement('td');
-                td.colSpan = 5;
-                td.className = 'table-empty';
-                td.textContent = 'No pending Vault whitelist deletions scheduled.';
-                tr.appendChild(td);
-                tbody.appendChild(tr);
+                renderEmptyTableRow(tbody, 5, 'No pending Vault whitelist deletions scheduled.');
                 return;
             }
 
@@ -419,27 +571,20 @@
                 const tdActions = document.createElement('td');
                 const wrap = document.createElement('div');
                 wrap.className = 'row-actions-group';
-                const revokeBtn = document.createElement('button');
-                revokeBtn.type = 'button';
-                revokeBtn.className = 'btn btn-danger btn-sm';
-                revokeBtn.textContent = 'Revoke in Vault';
-                revokeBtn.addEventListener('click', async () => {
-                    const ok = await showConfirmModal({
+                wrap.appendChild(makeConfirmedActionButton({
+                    label: 'Revoke in Vault',
+                    confirm: {
                         title: 'Revoke Vault Whitelist Grant',
                         message: `Remove ${g.target_address} from Vault group "${g.vault_group_name}" immediately?`,
                         confirmText: 'Revoke in Vault',
                         danger: true
-                    });
-                    if (!ok) return;
-                    try {
+                    },
+                    action: async () => {
                         await apiFetch(`/grants/${g.id}/revoke`, { method: 'POST' });
                         showToast(`Removed ${g.target_address} from ${g.vault_group_name}`);
                         loadGrants();
-                    } catch (err) {
-                        showToast(err.message, true);
                     }
-                });
-                wrap.appendChild(revokeBtn);
+                }));
                 tdActions.appendChild(wrap);
 
                 tr.append(tdTarget, tdGroup, tdRet, tdStatus, tdActions);
@@ -490,6 +635,7 @@
         el('minted-api-key-val').textContent = minted?.api_key || '';
         el('minted-signing-secret-val').textContent = minted?.signing_secret || '';
         setModalVisible('secret-reveal-modal', true);
+        el('secret-reveal-dismiss-btn').focus();
     }
 
     function renderKeyGroupCheckboxes(existingKey) {
@@ -630,13 +776,7 @@
             const tbody = el('links-table-body');
             tbody.innerHTML = '';
             if (!resp.links.length) {
-                const tr = document.createElement('tr');
-                const td = document.createElement('td');
-                td.colSpan = 8;
-                td.className = 'table-empty';
-                td.textContent = 'No whitelist links found.';
-                tr.appendChild(td);
-                tbody.appendChild(tr);
+                renderEmptyTableRow(tbody, 8, 'No whitelist links found.');
                 return;
             }
 
@@ -685,65 +825,44 @@
                 const wrap = document.createElement('div');
                 wrap.className = 'row-actions-group';
 
-                const copyBtn = document.createElement('button');
-                copyBtn.type = 'button';
-                copyBtn.className = 'btn btn-secondary btn-sm';
-                copyBtn.textContent = 'Copy URL';
-                copyBtn.addEventListener('click', () => copyText(fullShareUrl(link.share_path), 'Link URL copied'));
-
-                const detailsBtn = document.createElement('button');
-                detailsBtn.type = 'button';
-                detailsBtn.className = 'btn btn-secondary btn-sm';
-                detailsBtn.textContent = 'Details';
-                detailsBtn.addEventListener('click', () => openLinkDetails(link.id));
-
-                wrap.append(copyBtn, detailsBtn);
+                wrap.append(
+                    makeActionButton('Copy URL', 'btn btn-secondary btn-sm', () =>
+                        copyText(fullShareUrl(link.share_path), 'Link URL copied')
+                    ),
+                    makeActionButton('Details', 'btn btn-secondary btn-sm', () => openLinkDetails(link.id))
+                );
 
                 if (link.status === 'active') {
-                    const revokeBtn = document.createElement('button');
-                    revokeBtn.type = 'button';
-                    revokeBtn.className = 'btn btn-danger btn-sm';
-                    revokeBtn.textContent = 'Revoke';
-                    revokeBtn.addEventListener('click', async () => {
-                        const ok = await showConfirmModal({
+                    wrap.appendChild(makeConfirmedActionButton({
+                        label: 'Revoke',
+                        confirm: {
                             title: 'Revoke Whitelist Link',
                             message: `Revoke link ${link.token_prefix}... (${link.vault_group_name})? Future visitor submissions will be rejected immediately.`,
                             confirmText: 'Revoke Link',
                             danger: true
-                        });
-                        if (!ok) return;
-                        try {
+                        },
+                        action: async () => {
                             await apiFetch(`/links/${link.id}/revoke`, { method: 'POST' });
                             showToast('Link revoked');
                             loadLinks();
-                        } catch (err) {
-                            showToast(err.message, true);
                         }
-                    });
-                    wrap.appendChild(revokeBtn);
+                    }));
                 }
 
-                const delBtn = document.createElement('button');
-                delBtn.type = 'button';
-                delBtn.className = 'btn btn-danger btn-sm';
-                delBtn.textContent = 'Delete';
-                delBtn.addEventListener('click', async () => {
-                    const ok = await showConfirmModal({
+                wrap.appendChild(makeConfirmedActionButton({
+                    label: 'Delete',
+                    confirm: {
                         title: 'Delete Whitelist Link',
                         message: `Permanently delete link ${link.token_prefix}... (${link.vault_group_name}) and its recorded usage history? Existing Vault entries are unaffected.`,
                         confirmText: 'Delete Link',
                         danger: true
-                    });
-                    if (!ok) return;
-                    try {
+                    },
+                    action: async () => {
                         await apiFetch(`/links/${link.id}`, { method: 'DELETE' });
                         showToast('Link deleted');
                         loadLinks();
-                    } catch (err) {
-                        showToast(err.message, true);
                     }
-                });
-                wrap.appendChild(delBtn);
+                }));
 
                 tdActions.appendChild(wrap);
                 tr.append(tdTok, tdGrp, tdCause, tdPolicy, tdUses, tdExp, tdStatus, tdActions);
@@ -777,35 +896,14 @@
                 ['Cause Note', data.link.cause_note || '(none)'],
                 ['Welcome Message', data.link.welcome_message]
             ];
-            items.forEach(([k, v]) => {
-                const div = document.createElement('div');
-                div.className = 'kv-item';
-                const ks = document.createElement('span');
-                ks.className = 'kv-key';
-                ks.textContent = k;
-                const vs = document.createElement('span');
-                vs.className = 'kv-value';
-                if (v instanceof Node) {
-                    vs.appendChild(v);
-                } else {
-                    vs.textContent = v;
-                }
-                div.append(ks, vs);
-                summary.appendChild(div);
-            });
+            renderKvGrid(summary, items);
 
             el('modal-link-url-input').value = fullShareUrl(data.link.share_path);
 
             const tbody = el('link-usages-body');
             tbody.innerHTML = '';
             if (!data.usages.length) {
-                const tr = document.createElement('tr');
-                const td = document.createElement('td');
-                td.colSpan = 6;
-                td.className = 'table-empty';
-                td.textContent = 'No visitor submissions yet.';
-                tr.appendChild(td);
-                tbody.appendChild(tr);
+                renderEmptyTableRow(tbody, 6, 'No visitor submissions yet.');
             } else {
                 data.usages.forEach((u) => {
                     const tr = document.createElement('tr');
@@ -826,6 +924,7 @@
                 });
             }
             setModalVisible('link-details-modal', true);
+            el('close-link-details-btn').focus();
         } catch (err) {
             showToast(err.message, true);
         }
@@ -882,6 +981,7 @@
                     cb.type = 'checkbox';
                     cb.className = 'row-select';
                     cb.dataset.id = k.id;
+                    cb.setAttribute('aria-label', `Select key ${k.name}`);
                     cb.checked = state.selectedKeyIds.has(k.id);
                     cb.addEventListener('change', () => {
                         if (cb.checked) {
@@ -963,63 +1063,47 @@
                 const wrap = document.createElement('div');
                 wrap.className = 'row-actions-group';
 
-                const editBtn = document.createElement('button');
-                editBtn.type = 'button';
-                editBtn.className = 'btn btn-secondary btn-sm';
-                editBtn.textContent = k.is_master ? 'Edit Bound IPs' : 'Edit';
-                editBtn.addEventListener('click', () => showKeyForm(k));
-                wrap.appendChild(editBtn);
+                wrap.appendChild(
+                    makeActionButton(
+                        k.is_master ? 'Edit Bound IPs' : 'Edit',
+                        'btn btn-secondary btn-sm',
+                        () => showKeyForm(k)
+                    )
+                );
 
                 if (!k.is_master) {
-                    const rotKeyBtn = document.createElement('button');
-                    rotKeyBtn.type = 'button';
-                    rotKeyBtn.className = 'btn btn-secondary btn-sm';
-                    rotKeyBtn.textContent = 'Rotate Key';
-                    rotKeyBtn.addEventListener('click', async () => {
-                        const ok = await showConfirmModal({
-                            title: 'Rotate API Key',
-                            message: `Issue a new API key and signing secret for "${k.name}"? The previous credentials will stop working immediately.`,
-                            confirmText: 'Rotate Key',
-                            danger: true
-                        });
-                        if (!ok) return;
-                        try {
-                            const res = await apiFetch(`/keys/${k.id}/rotate`, { method: 'POST' });
-                            showMintedKey(`Rotated API Key (${k.name})`, res);
-                            loadKeys();
-                        } catch (err) {
-                            showToast(err.message, true);
-                        }
-                    });
-                    wrap.appendChild(rotKeyBtn);
-
-                    const rotSecBtn = document.createElement('button');
-                    rotSecBtn.type = 'button';
-                    rotSecBtn.className = 'btn btn-secondary btn-sm';
-                    rotSecBtn.textContent = 'Rotate Secret';
-                    rotSecBtn.addEventListener('click', async () => {
-                        const ok = await showConfirmModal({
-                            title: 'Rotate Signing Secret',
-                            message: `Generate a new HMAC signing secret for "${k.name}"? Its API key stays unchanged, but the current signing secret stops working immediately.`,
-                            confirmText: 'Rotate Secret',
-                            danger: true
-                        });
-                        if (!ok) return;
-                        try {
-                            const res = await apiFetch(`/keys/${k.id}/rotate-secret`, { method: 'POST' });
-                            showMintedKey(`Rotated Signing Secret (${k.name})`, res);
-                        } catch (err) {
-                            showToast(err.message, true);
-                        }
-                    });
-                    wrap.appendChild(rotSecBtn);
-
-                    const delBtn = document.createElement('button');
-                    delBtn.type = 'button';
-                    delBtn.className = 'btn btn-danger btn-sm';
-                    delBtn.textContent = 'Delete';
-                    delBtn.addEventListener('click', () => handleDeleteKey(k));
-                    wrap.appendChild(delBtn);
+                    wrap.append(
+                        makeConfirmedActionButton({
+                            label: 'Rotate Key',
+                            className: 'btn btn-secondary btn-sm',
+                            confirm: {
+                                title: 'Rotate API Key',
+                                message: `Issue a new API key and signing secret for "${k.name}"? The previous credentials will stop working immediately.`,
+                                confirmText: 'Rotate Key',
+                                danger: true
+                            },
+                            action: async () => {
+                                const res = await apiFetch(`/keys/${k.id}/rotate`, { method: 'POST' });
+                                showMintedKey(`Rotated API Key (${k.name})`, res);
+                                loadKeys();
+                            }
+                        }),
+                        makeConfirmedActionButton({
+                            label: 'Rotate Secret',
+                            className: 'btn btn-secondary btn-sm',
+                            confirm: {
+                                title: 'Rotate Signing Secret',
+                                message: `Generate a new HMAC signing secret for "${k.name}"? Its API key stays unchanged, but the current signing secret stops working immediately.`,
+                                confirmText: 'Rotate Secret',
+                                danger: true
+                            },
+                            action: async () => {
+                                const res = await apiFetch(`/keys/${k.id}/rotate-secret`, { method: 'POST' });
+                                showMintedKey(`Rotated Signing Secret (${k.name})`, res);
+                            }
+                        }),
+                        makeActionButton('Delete', 'btn btn-danger btn-sm', () => handleDeleteKey(k))
+                    );
                 }
 
                 tdActions.appendChild(wrap);
@@ -1069,6 +1153,7 @@
                 sel.appendChild(opt);
             });
         setModalVisible('delete-key-modal', true);
+        el('reassign-owner-select').focus();
     }
 
     async function batchDeleteKeys() {
@@ -1115,6 +1200,8 @@
         ev.preventDefault();
         hideError('key-form-error');
         const boundVal = el('kf-bound-ips').value.trim();
+        const submitBtn = el('kf-submit-btn');
+        submitBtn.disabled = true;
 
         try {
             if (state.editingKey) {
@@ -1149,6 +1236,8 @@
             }
         } catch (err) {
             showError('key-form-error', err.message);
+        } finally {
+            submitBtn.disabled = false;
         }
     }
 
@@ -1241,13 +1330,7 @@
             tbody.innerHTML = '';
 
             if (!resp.logs.length) {
-                const tr = document.createElement('tr');
-                const td = document.createElement('td');
-                td.colSpan = 6;
-                td.className = 'table-empty';
-                td.textContent = 'No audit log entries matching filters.';
-                tr.appendChild(td);
-                tbody.appendChild(tr);
+                renderEmptyTableRow(tbody, 6, 'No audit log entries matching filters.');
             } else {
                 resp.logs.forEach((entry) => {
                     const tr = document.createElement('tr');
@@ -1335,18 +1418,7 @@
                     `keys=${cfg.api_key_count ?? '-'}, links=${cfg.link_count ?? '-'}, usages=${cfg.link_usage_count ?? '-'}, grants=${cfg.pending_grant_count ?? '-'}, audits=${cfg.audit_log_count ?? '-'}`
                 ]);
             }
-            pairs.forEach(([k, v]) => {
-                const item = document.createElement('div');
-                item.className = 'kv-item';
-                const ks = document.createElement('span');
-                ks.className = 'kv-key';
-                ks.textContent = k;
-                const vs = document.createElement('span');
-                vs.className = 'kv-value font-mono';
-                vs.textContent = v;
-                item.append(ks, vs);
-                grid.appendChild(item);
-            });
+            renderKvGrid(grid, pairs, 'kv-value font-mono');
         } catch (err) {
             showToast(err.message, true);
         }
@@ -1414,7 +1486,9 @@
             `Limits: up to ${limits.max_ttl_hours}h link, ${usesLabel}, ${daysLabel} (daily cleanup ${cleanupTimeLabel()})${me.is_master && limits.master_bypass_link_limits ? ' [Master bypass active]' : ''}`;
 
         el('login-screen').classList.add('hidden');
+        el('login-screen').setAttribute('aria-hidden', 'true');
         el('app-container').classList.remove('hidden');
+        el('app-container').removeAttribute('aria-hidden');
 
         await loadVaultGroups();
         switchTab('links');
@@ -1425,25 +1499,43 @@
 
         el('login-form').addEventListener('submit', async (ev) => {
             ev.preventDefault();
-            el('login-error').classList.add('hidden');
-            state.apiKey = el('api-key-input').value.trim();
-            state.signingSecret = el('signing-secret-input').value.trim();
-            state.apiBase = el('api-base-input').value.trim();
+            hideError('login-error');
+            const submitBtn = el('login-submit-btn');
+            const defaultLabel = submitBtn.dataset.defaultLabel || submitBtn.textContent;
+            submitBtn.dataset.defaultLabel = defaultLabel;
+
+            const apiKey = el('api-key-input').value.trim();
+            const signingSecret = el('signing-secret-input').value.trim();
+            const apiBase = el('api-base-input').value.trim();
+            if (!apiKey || !signingSecret) {
+                showError('login-error', 'API key and signing secret are required.');
+                return;
+            }
+
+            state.apiKey = apiKey;
+            state.signingSecret = signingSecret;
+            state.apiBase = apiBase;
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Unlocking...';
 
             try {
                 await authenticateAndEnter();
-                sessionStorage.setItem(STORAGE_KEY_API, state.apiKey);
-                sessionStorage.setItem(STORAGE_KEY_SECRET, state.signingSecret);
-                localStorage.setItem(STORAGE_KEY_BASE, state.apiBase);
+                safeStorageSet(window.sessionStorage, STORAGE_KEY_API, state.apiKey);
+                safeStorageSet(window.sessionStorage, STORAGE_KEY_SECRET, state.signingSecret);
+                safeStorageSet(window.localStorage, STORAGE_KEY_BASE, state.apiBase);
             } catch (err) {
-                el('login-error').textContent = err.message;
-                el('login-error').classList.remove('hidden');
+                state.apiKey = '';
+                state.signingSecret = '';
+                showError('login-error', err.message);
+            } finally {
+                submitBtn.disabled = false;
+                submitBtn.textContent = defaultLabel;
             }
         });
 
         el('logout-btn').addEventListener('click', () => {
-            sessionStorage.removeItem(STORAGE_KEY_API);
-            sessionStorage.removeItem(STORAGE_KEY_SECRET);
+            safeStorageRemove(window.sessionStorage, STORAGE_KEY_API);
+            safeStorageRemove(window.sessionStorage, STORAGE_KEY_SECRET);
             state.apiKey = '';
             state.signingSecret = '';
             state.me = null;
@@ -1470,15 +1562,21 @@
             el('caller-tier-badge').className = 'identity-pill';
             el('caller-tier-badge').replaceChildren();
             el('caller-tier-badge').removeAttribute('title');
+            ['login-error', 'link-form-error', 'key-form-error', 'kf-groups-error', 'delete-key-error', 'audit-error'].forEach(hideError);
             ['tab-btn-grants', 'tab-btn-keys', 'tab-btn-audit', 'tab-btn-settings'].forEach((id) => {
                 el(id).classList.add('hidden');
             });
             document.querySelectorAll('.modal-overlay').forEach((overlay) => {
                 overlay.classList.add('hidden');
+                overlay.setAttribute('aria-hidden', 'true');
             });
+            modalTriggerFocus.clear();
 
             el('app-container').classList.add('hidden');
+            el('app-container').setAttribute('aria-hidden', 'true');
             el('login-screen').classList.remove('hidden');
+            el('login-screen').removeAttribute('aria-hidden');
+            el('api-key-input').focus();
         });
 
         el('refresh-btn').addEventListener('click', refreshActiveTab);
@@ -1492,9 +1590,23 @@
 
         document.querySelectorAll('.tab-btn').forEach((btn) => {
             btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+            btn.addEventListener('keydown', (ev) => {
+                if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+                const visibleTabs = Array.from(document.querySelectorAll('.tab-btn')).filter(
+                    (b) => !b.classList.contains('hidden')
+                );
+                const idx = visibleTabs.indexOf(btn);
+                if (idx === -1 || visibleTabs.length < 2) return;
+                ev.preventDefault();
+                const nextIdx = (idx + (ev.key === 'ArrowRight' ? 1 : -1) + visibleTabs.length) % visibleTabs.length;
+                const nextBtn = visibleTabs[nextIdx];
+                nextBtn.focus();
+                switchTab(nextBtn.dataset.tab);
+            });
         });
 
         el('btn-open-create-link').addEventListener('click', () => {
+            hideError('link-form-error');
             setModalVisible('create-link-modal', true);
             el('link-group-select').focus();
         });
@@ -1508,6 +1620,9 @@
 
         el('create-link-form').addEventListener('submit', async (ev) => {
             ev.preventDefault();
+            hideError('link-form-error');
+            const submitBtn = el('create-link-btn');
+            submitBtn.disabled = true;
             try {
                 const payload = {
                     group_name: el('link-group-select').value,
@@ -1526,12 +1641,17 @@
                 el('link-welcome-input').value = '';
                 el('link-allow-private-checkbox').checked = false;
                 if (state.me?.link_limits) {
+                    el('link-ttl-input').value = String(state.me.link_limits.default_ttl_hours);
+                    el('link-max-uses-input').value = String(state.me.link_limits.default_max_uses);
                     el('link-duration-days-input').value = String(state.me.link_limits.default_whitelist_duration_days);
                 }
                 showToast('Whitelist link generated');
                 loadLinks();
             } catch (err) {
+                showError('link-form-error', err.message);
                 showToast(err.message, true);
+            } finally {
+                submitBtn.disabled = false;
             }
         });
 
@@ -1541,24 +1661,23 @@
         el('links-status-filter').addEventListener('change', loadLinks);
 
         el('grants-status-filter').addEventListener('change', loadGrants);
-        el('run-cleanup-btn').addEventListener('click', async () => {
-            const ok = await showConfirmModal({
-                title: 'Run Vault Cleanup Sweep',
-                message: 'Check all overdue whitelist grants right now and remove expired IPs from Vault?',
-                confirmText: 'Run Cleanup Sweep',
-                danger: false
-            });
-            if (!ok) return;
-            try {
-                const rep = await apiFetch('/maintenance/cleanup', { method: 'POST' });
-                showToast(
-                    `Cleanup sweep done: removed ${rep.removed_from_vault}/${rep.checked}, failed ${rep.failed}`
-                );
-                loadGrants();
-            } catch (err) {
-                showToast(err.message, true);
-            }
-        });
+        el('run-cleanup-btn').addEventListener('click', () =>
+            runConfirmedAction(
+                {
+                    title: 'Run Vault Cleanup Sweep',
+                    message: 'Check all overdue whitelist grants right now and remove expired IPs from Vault?',
+                    confirmText: 'Run Cleanup Sweep',
+                    danger: false
+                },
+                async () => {
+                    const rep = await apiFetch('/maintenance/cleanup', { method: 'POST' });
+                    showToast(
+                        `Cleanup sweep done: removed ${rep.removed_from_vault}/${rep.checked}, failed ${rep.failed}`
+                    );
+                    loadGrants();
+                }
+            )
+        );
 
         el('btn-open-create-key').addEventListener('click', () => showKeyForm(null));
         el('key-form').addEventListener('submit', handleKeyFormSubmit);
@@ -1658,7 +1777,7 @@
                     resolveConfirmModal(false);
                 }
                 document.querySelectorAll('.modal-overlay').forEach((overlay) => {
-                    if (overlay.id !== 'confirm-modal') {
+                    if (overlay.id !== 'confirm-modal' && !overlay.classList.contains('hidden')) {
                         setModalVisible(overlay.id, false);
                     }
                 });
@@ -1671,10 +1790,12 @@
         showError('login-error', 'This UI must be opened over http(s) from the simply_white_list server, not via file://.');
     } else if (state.apiKey && state.signingSecret) {
         authenticateAndEnter().catch((err) => {
-            sessionStorage.removeItem(STORAGE_KEY_API);
-            sessionStorage.removeItem(STORAGE_KEY_SECRET);
+            safeStorageRemove(window.sessionStorage, STORAGE_KEY_API);
+            safeStorageRemove(window.sessionStorage, STORAGE_KEY_SECRET);
             state.apiKey = '';
             state.signingSecret = '';
+            el('login-screen').removeAttribute('aria-hidden');
+            el('app-container').setAttribute('aria-hidden', 'true');
             showError('login-error', `Saved session could not be restored: ${err.message}`);
         });
     }

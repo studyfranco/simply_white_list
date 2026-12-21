@@ -9,7 +9,7 @@ use axum::{Extension, Json};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, FromQueryResult, QueryFilter,
-    QueryOrder, QuerySelect, SqliteTransactionMode, TransactionOptions, TransactionTrait,
+    QueryOrder, QuerySelect, TransactionTrait,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -23,7 +23,7 @@ use crate::api::guards::{
 use crate::bound_ips::validate_bound_ips;
 use crate::crypto::{generate_api_key, generate_signing_secret, safe_prefix, sha256_hex};
 use crate::entities::{api_key, vault_group_permission, whitelist_link};
-use crate::error::AppError;
+use crate::error::{AppError, begin_immediate_tx, is_unique_constraint_violation};
 use crate::extract::{StrictJson, StrictPath, StrictQuery};
 use crate::middleware::{AuthenticatedKey, ClientIp};
 use crate::state::AppState;
@@ -414,13 +414,7 @@ pub async fn update_key(
     let now = OffsetDateTime::now_utc();
     active.updated_at = Set(now);
 
-    let txn = state
-        .db
-        .begin_with_options(TransactionOptions {
-            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-            ..Default::default()
-        })
-        .await?;
+    let txn = begin_immediate_tx(&state.db).await?;
     let updated = active.update(&txn).await?;
 
     if let Some(ref updated_name) = new_name {
@@ -587,13 +581,7 @@ pub async fn delete_key(
         ));
     }
 
-    let txn = state
-        .db
-        .begin_with_options(TransactionOptions {
-            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-            ..Default::default()
-        })
-        .await?;
+    let txn = begin_immediate_tx(&state.db).await?;
 
     let target = api_key::Entity::find_by_id(target_id)
         .one(&txn)
@@ -783,10 +771,12 @@ pub async fn grant_key_group(
     let group_name = sanitize_single_line(&payload.group_name, "group_name", 120, false)?;
     let vault_group = resolve_whitelist_group(&state.vault_client, &group_name).await?;
 
+    let txn = begin_immediate_tx(&state.db).await?;
+
     let duplicate = vault_group_permission::Entity::find()
         .filter(vault_group_permission::Column::ApiKeyId.eq(target_id))
         .filter(vault_group_permission::Column::VaultGroupName.eq(&vault_group.name))
-        .one(&state.db)
+        .one(&txn)
         .await?;
     if duplicate.is_some() {
         return Err(AppError::Conflict(format!(
@@ -796,7 +786,6 @@ pub async fn grant_key_group(
     }
 
     let now = OffsetDateTime::now_utc();
-    let txn = state.db.begin().await?;
     let perm = vault_group_permission::ActiveModel {
         id: Set(Uuid::new_v4()),
         api_key_id: Set(target_id),
@@ -805,7 +794,8 @@ pub async fn grant_key_group(
         created_at: Set(now),
     }
     .insert(&txn)
-    .await?;
+    .await
+    .map_err(|err| map_group_permission_insert_err(err, &vault_group.name))?;
 
     create_audit_log(
         &txn,
@@ -911,4 +901,14 @@ async fn build_key_view(state: &AppState, k: api_key::Model) -> Result<ApiKeyVie
         created_at: k.created_at,
         updated_at: k.updated_at,
     })
+}
+
+fn map_group_permission_insert_err(err: sea_orm::DbErr, group_name: &str) -> AppError {
+    if is_unique_constraint_violation(&err) {
+        AppError::Conflict(format!(
+            "API key already holds permission for Vault group '{group_name}'"
+        ))
+    } else {
+        AppError::Database(err)
+    }
 }

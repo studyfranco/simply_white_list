@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::crypto::{sha256_hex, sign_canonical_v1};
+use crate::crypto::{append_sha256_hex, sign_canonical_v1};
 use crate::error::AppError;
 
 /// Upstream group descriptor returned by `simply_ip_vault` `GET /api/groups`.
@@ -273,11 +273,13 @@ impl VaultClient {
         path_and_query: &str,
         raw_body: &[u8],
     ) -> i64 {
-        let key = format!(
-            "{}:{path_and_query}:{}",
-            method.as_str(),
-            sha256_hex(raw_body)
-        );
+        let method_str = method.as_str();
+        let mut key = String::with_capacity(method_str.len() + 1 + path_and_query.len() + 1 + 64);
+        key.push_str(method_str);
+        key.push(':');
+        key.push_str(path_and_query);
+        key.push(':');
+        append_sha256_hex(raw_body, &mut key);
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let mut guard = self.last_signed_ts.lock().await;
         let ts = match guard.get(&key).copied() {
@@ -325,7 +327,8 @@ impl VaultClient {
         }
 
         let resp = req.send().await.map_err(|err| {
-            AppError::BadGateway(format!("Failed to reach simply_ip_vault: {err}"))
+            let sanitized = err.without_url();
+            AppError::BadGateway(format!("Failed to reach simply_ip_vault: {sanitized}"))
         })?;
         let status = resp.status();
         if status.is_redirection() {
@@ -334,10 +337,10 @@ impl VaultClient {
                 status.as_u16()
             )));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| AppError::BadGateway(format!("Failed reading Vault response: {err}")))?;
+        let bytes = resp.bytes().await.map_err(|err| {
+            let sanitized = err.without_url();
+            AppError::BadGateway(format!("Failed reading Vault response: {sanitized}"))
+        })?;
 
         Ok((status, bytes.to_vec()))
     }
@@ -445,5 +448,79 @@ mod tests {
         assert!(recorded[0].get("group_name").is_none());
         assert_eq!(recorded[1]["group_name"], "legacy_group");
         assert!(recorded[1].get("group_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn transport_errors_omit_internal_vault_url_and_port() {
+        use tokio::io::AsyncWriteExt;
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+
+        let dead_client = VaultClient {
+            http: Client::builder()
+                .redirect(Policy::none())
+                .timeout(Duration::from_secs(2))
+                .build()
+                .expect("client"),
+            creds: Some(VaultCredentials {
+                base_url: format!("http://{closed_addr}"),
+                api_key: "k".to_owned(),
+                signing_secret: "s".to_owned(),
+            }),
+            last_signed_ts: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let send_err = dead_client
+            .list_all_groups()
+            .await
+            .expect_err("unreachable vault must error");
+        assert!(matches!(send_err, AppError::BadGateway(_)));
+        let send_msg = send_err.to_string();
+        assert!(
+            !send_msg.contains(&closed_addr.port().to_string()),
+            "{send_msg}"
+        );
+        assert!(!send_msg.contains("127.0.0.1"), "{send_msg}");
+        assert!(!send_msg.contains("http://"), "{send_msg}");
+
+        let trunc_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let trunc_addr = trunc_listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = trunc_listener.accept().await {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\n{\"partial\":")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let trunc_client = VaultClient {
+            http: Client::builder()
+                .redirect(Policy::none())
+                .timeout(Duration::from_secs(2))
+                .build()
+                .expect("client"),
+            creds: Some(VaultCredentials {
+                base_url: format!("http://{trunc_addr}"),
+                api_key: "k".to_owned(),
+                signing_secret: "s".to_owned(),
+            }),
+            last_signed_ts: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let body_err = trunc_client
+            .list_all_groups()
+            .await
+            .expect_err("truncated body must error");
+        assert!(matches!(body_err, AppError::BadGateway(_)));
+        let body_msg = body_err.to_string();
+        assert!(
+            !body_msg.contains(&trunc_addr.port().to_string()),
+            "{body_msg}"
+        );
+        assert!(!body_msg.contains("127.0.0.1"), "{body_msg}");
+        assert!(!body_msg.contains("http://"), "{body_msg}");
     }
 }

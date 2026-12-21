@@ -16,7 +16,6 @@ use axum::response::{IntoResponse, Response};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter,
-    SqliteTransactionMode, TransactionOptions, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -28,7 +27,9 @@ use crate::api::links::compute_link_status;
 use crate::cleanup::{compute_whitelist_expiry, sync_grant_expiration_with_conn};
 use crate::crypto::sha256_hex;
 use crate::entities::{api_key, link_usage, vault_group_permission, whitelist_link};
-use crate::error::{AppError, is_transient_lock_error};
+use crate::error::{
+    AppError, DEFAULT_LOCK_RETRY_ATTEMPTS, begin_immediate_tx, retry_on_transient_lock,
+};
 use crate::extract::{StrictJson, StrictPath, StrictQuery};
 use crate::ip_detect::{
     IpFamily, ProbeTokenError, normalize_for_probe, normalize_for_whitelist, sign_probe_token,
@@ -36,8 +37,6 @@ use crate::ip_detect::{
 };
 use crate::middleware::{extract_peer_ip, resolve_client_ip};
 use crate::state::AppState;
-
-const SUBMIT_LOCK_RETRY_ATTEMPTS: usize = 3;
 
 /// Optional query parameters for `GET /public/probe`.
 #[derive(Debug, Deserialize)]
@@ -392,85 +391,65 @@ async fn record_usage_grants_and_audit(
     link: &whitelist_link::Model,
     rec: &SubmissionRecord<'_>,
 ) -> Result<(), AppError> {
-    let mut attempt = 0usize;
-    loop {
-        attempt += 1;
-        let tx_res: Result<(), sea_orm::DbErr> = async {
-            let txn = state
-                .db
-                .begin_with_options(TransactionOptions {
-                    sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-                    ..Default::default()
-                })
-                .await?;
+    retry_on_transient_lock(DEFAULT_LOCK_RETRY_ATTEMPTS, || async {
+        let txn = begin_immediate_tx(&state.db).await?;
 
-            link_usage::ActiveModel {
-                id: Set(Uuid::new_v4()),
-                link_id: Set(link.id),
-                visitor_name: Set(rec.visitor_name.to_owned()),
-                detected_ipv4: Set(rec.pushed_v4.map(str::to_owned)),
-                detected_ipv6_cidr: Set(rec.pushed_v6.map(str::to_owned)),
-                applied_cause: Set(rec.applied_cause.to_owned()),
-                client_ip: Set(rec.direct_ip.to_canonical().to_string()),
-                created_at: Set(rec.now),
-            }
-            .insert(&txn)
-            .await?;
+        link_usage::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            link_id: Set(link.id),
+            visitor_name: Set(rec.visitor_name.to_owned()),
+            detected_ipv4: Set(rec.pushed_v4.map(str::to_owned)),
+            detected_ipv6_cidr: Set(rec.pushed_v6.map(str::to_owned)),
+            applied_cause: Set(rec.applied_cause.to_owned()),
+            client_ip: Set(rec.direct_ip.to_canonical().to_string()),
+            created_at: Set(rec.now),
+        }
+        .insert(&txn)
+        .await?;
 
-            for addr in [rec.pushed_v4, rec.pushed_v6].into_iter().flatten() {
-                sync_grant_expiration_with_conn(
-                    &txn,
-                    addr,
-                    link.vault_group_id,
-                    &link.vault_group_name,
-                    rec.expires_at,
-                )
-                .await?;
-            }
-
-            let summary = format!(
-                "visitor='{}', v4={}, v6={}, group={}, duration_days={}",
-                rec.visitor_name,
-                rec.pushed_v4.unwrap_or("-"),
-                rec.pushed_v6.unwrap_or("-"),
-                link.vault_group_name,
-                link.whitelist_duration_days
-            );
-            create_audit_log(
+        for addr in [rec.pushed_v4, rec.pushed_v6].into_iter().flatten() {
+            sync_grant_expiration_with_conn(
                 &txn,
-                AuditActor::public_visitor(&link.token_prefix),
-                rec.direct_ip,
-                "LINK_USED",
-                Some(format!(
-                    "whitelist_link:{} ({})",
-                    link.id, link.token_prefix
-                )),
-                Some(summary),
+                addr,
+                link.vault_group_id,
+                &link.vault_group_name,
+                rec.expires_at,
             )
             .await?;
-
-            txn.commit().await
         }
-        .await;
 
-        match tx_res {
-            Ok(()) => return Ok(()),
-            Err(err) if is_transient_lock_error(&err) && attempt < SUBMIT_LOCK_RETRY_ATTEMPTS => {
-                tokio::time::sleep(Duration::from_millis(
-                    50 * u64::try_from(attempt).unwrap_or(1),
-                ))
-                .await;
-            }
-            Err(err) => {
-                tracing::error!(
-                    link_id = %link.id,
-                    error = %err,
-                    "Failed persisting whitelist submission grants/usage after Vault push"
-                );
-                return Err(AppError::Database(err));
-            }
-        }
-    }
+        let summary = format!(
+            "visitor='{}', v4={}, v6={}, group={}, duration_days={}",
+            rec.visitor_name,
+            rec.pushed_v4.unwrap_or("-"),
+            rec.pushed_v6.unwrap_or("-"),
+            link.vault_group_name,
+            link.whitelist_duration_days
+        );
+        create_audit_log(
+            &txn,
+            AuditActor::public_visitor(&link.token_prefix),
+            rec.direct_ip,
+            "LINK_USED",
+            Some(format!(
+                "whitelist_link:{} ({})",
+                link.id, link.token_prefix
+            )),
+            Some(summary),
+        )
+        .await?;
+
+        txn.commit().await
+    })
+    .await
+    .map_err(|err| {
+        tracing::error!(
+            link_id = %link.id,
+            error = %err,
+            "Failed persisting whitelist submission grants/usage after Vault push"
+        );
+        AppError::Database(err)
+    })
 }
 
 struct ResolvedSubmissionIps {
@@ -645,13 +624,7 @@ async fn claim_usage_slot(
     link_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<bool, AppError> {
-    let txn = state
-        .db
-        .begin_with_options(TransactionOptions {
-            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-            ..Default::default()
-        })
-        .await?;
+    let txn = begin_immediate_tx(&state.db).await?;
     let res = whitelist_link::Entity::update_many()
         .col_expr(
             whitelist_link::Column::UsedCount,
@@ -676,14 +649,7 @@ async fn claim_usage_slot(
 }
 
 async fn release_usage_slot(state: &AppState, link_id: Uuid) {
-    let txn = match state
-        .db
-        .begin_with_options(TransactionOptions {
-            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-            ..Default::default()
-        })
-        .await
-    {
+    let txn = match begin_immediate_tx(&state.db).await {
         Ok(t) => t,
         Err(err) => {
             tracing::error!(link_id = %link_id, error = %err, "Failed starting tx to release usage slot");

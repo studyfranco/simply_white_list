@@ -460,12 +460,6 @@ fn resolve_ttl_seconds(
     ttl_hours: Option<i64>,
     ttl_seconds: Option<i64>,
 ) -> Result<i64, AppError> {
-    if ttl_hours.is_some() && ttl_seconds.is_some() {
-        return Err(AppError::BadRequest(
-            "Provide either ttl_hours or ttl_seconds, not both".to_owned(),
-        ));
-    }
-
     let ttl_secs = match (ttl_hours, ttl_seconds) {
         (Some(hours), None) => {
             if hours < 1 {
@@ -481,7 +475,22 @@ fn resolve_ttl_seconds(
             }
             secs
         }
-        (None, None) => state.config.default_link_ttl_hours * 3600,
+        (None, None) => {
+            if state.config.default_link_ttl_hours < 1 {
+                return Err(AppError::Internal(
+                    "Configured default_link_ttl_hours must be >= 1".to_owned(),
+                ));
+            }
+            state
+                .config
+                .default_link_ttl_hours
+                .checked_mul(3600)
+                .ok_or_else(|| {
+                    AppError::Internal(
+                        "Configured default_link_ttl_hours overflows bounds".to_owned(),
+                    )
+                })?
+        }
         (Some(_), Some(_)) => {
             return Err(AppError::BadRequest(
                 "Provide either ttl_hours or ttl_seconds, not both".to_owned(),
@@ -490,12 +499,20 @@ fn resolve_ttl_seconds(
     };
 
     let bypass = caller.is_master && state.config.master_bypass_link_limits;
-    let max_secs = state.config.max_link_ttl_hours * 3600;
-    if !bypass && ttl_secs > max_secs {
-        return Err(AppError::BadRequest(format!(
-            "Requested link TTL exceeds configured maximum of {} hour(s) ({max_secs}s)",
-            state.config.max_link_ttl_hours
-        )));
+    if !bypass {
+        let max_secs = state
+            .config
+            .max_link_ttl_hours
+            .checked_mul(3600)
+            .ok_or_else(|| {
+                AppError::Internal("Configured max_link_ttl_hours overflows bounds".to_owned())
+            })?;
+        if ttl_secs > max_secs {
+            return Err(AppError::BadRequest(format!(
+                "Requested link TTL exceeds configured maximum of {} hour(s) ({max_secs}s)",
+                state.config.max_link_ttl_hours
+            )));
+        }
     }
     if ttl_secs > 315_360_000 {
         return Err(AppError::BadRequest(
@@ -586,5 +603,120 @@ fn apply_status_filter(
         other => Err(AppError::BadRequest(format!(
             "Invalid status filter '{other}' (expected active, expired, exhausted, or revoked)"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use crate::config::{Config, TrustedProxies};
+    use crate::crypto::SecretCipher;
+    use crate::db;
+    use crate::master::MasterPin;
+    use crate::vault_client::VaultClient;
+
+    fn dummy_config(default_ttl_hours: i64, max_ttl_hours: i64) -> Config {
+        Config {
+            host: "127.0.0.1".to_owned(),
+            port: 3004,
+            database_url: "sqlite::memory:".to_owned(),
+            max_body_bytes: 1024 * 1024,
+            encryption_key_raw: None,
+            vault_base_url: None,
+            vault_api_key: None,
+            vault_signing_secret: None,
+            vault_timeout_secs: 5,
+            vault_delete_hard: false,
+            ipv4_probe_url: None,
+            ipv6_probe_url: None,
+            probe_allowed_origin: None,
+            probe_token_ttl_secs: 120,
+            probe_signing_secret: None,
+            default_link_ttl_hours: default_ttl_hours,
+            max_link_ttl_hours: max_ttl_hours,
+            default_link_max_uses: 1,
+            max_link_max_uses: 5,
+            default_whitelist_duration_days: 1,
+            max_whitelist_duration_days: 0,
+            whitelist_cleanup_hour: 5,
+            whitelist_cleanup_minute: 0,
+            audit_log_retention_days: 365,
+            master_bypass_link_limits: false,
+            trusted_proxies: TrustedProxies::default(),
+            bootstrap_subnet: None,
+            initial_master_key: None,
+            initial_master_signing_secret: None,
+            public_rate_limit_per_minute: 180,
+            api_rate_limit_per_minute: 300,
+            static_dir: PathBuf::from("static"),
+        }
+    }
+
+    fn dummy_caller() -> api_key::Model {
+        let now = OffsetDateTime::now_utc();
+        api_key::Model {
+            id: Uuid::new_v4(),
+            name: "test-master".to_owned(),
+            key_hash: "0".repeat(64),
+            signing_secret: None,
+            prefix: "swl_test".to_owned(),
+            is_master: true,
+            parent_key_id: None,
+            bound_ips: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_ttl_seconds_rejects_overflowing_hours_and_config_bounds() {
+        let conn = db::connect_and_migrate("sqlite::memory:")
+            .await
+            .expect("sqlite memory");
+        let cipher = Arc::new(SecretCipher::from_raw(None).expect("plain cipher"));
+        let caller = dummy_caller();
+        let overflow_hours = 2_562_047_788_015_216_i64;
+
+        let normal_cfg = dummy_config(24, 72);
+        let normal_vault = VaultClient::from_config(&normal_cfg).expect("vault client");
+        let normal_state = AppState::from_parts(
+            conn.clone(),
+            normal_cfg,
+            Arc::clone(&cipher),
+            MasterPin::pinned(caller.id),
+            normal_vault,
+        );
+        let user_err = resolve_ttl_seconds(&normal_state, &caller, Some(overflow_hours), None)
+            .expect_err("overflowing ttl_hours must fail");
+        assert!(matches!(user_err, AppError::BadRequest(_)));
+
+        let bad_default_cfg = dummy_config(overflow_hours, overflow_hours);
+        let bad_default_vault = VaultClient::from_config(&bad_default_cfg).expect("vault client");
+        let bad_default_state = AppState::from_parts(
+            conn.clone(),
+            bad_default_cfg,
+            Arc::clone(&cipher),
+            MasterPin::pinned(caller.id),
+            bad_default_vault,
+        );
+        let default_err = resolve_ttl_seconds(&bad_default_state, &caller, None, None)
+            .expect_err("overflowing default_link_ttl_hours must fail");
+        assert!(matches!(default_err, AppError::Internal(_)));
+
+        let bad_max_cfg = dummy_config(24, overflow_hours);
+        let bad_max_vault = VaultClient::from_config(&bad_max_cfg).expect("vault client");
+        let bad_max_state = AppState::from_parts(
+            conn,
+            bad_max_cfg,
+            cipher,
+            MasterPin::pinned(caller.id),
+            bad_max_vault,
+        );
+        let max_err = resolve_ttl_seconds(&bad_max_state, &caller, Some(1), None)
+            .expect_err("overflowing max_link_ttl_hours must fail");
+        assert!(matches!(max_err, AppError::Internal(_)));
     }
 }

@@ -206,15 +206,15 @@ impl TrustedProxies {
     }
 
     /// Resolves all static networks plus any currently-resolved hostname entries.
-    pub async fn resolved_networks(&self) -> Vec<IpNet> {
+    pub async fn resolved_networks(&self) -> std::borrow::Cow<'_, [IpNet]> {
         if self.hostnames.is_empty() {
-            return (*self.static_nets).clone();
+            return std::borrow::Cow::Borrowed(&self.static_nets);
         }
         let mut all = (*self.static_nets).clone();
         for host in self.hostnames.iter() {
             all.extend(self.dns_cache.resolve_nets(host).await);
         }
-        all
+        std::borrow::Cow::Owned(all)
     }
 
     /// Primes hostname resolution once at boot and, if any hostname failed (e.g. Docker DNS race),

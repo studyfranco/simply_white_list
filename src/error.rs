@@ -55,6 +55,82 @@ pub enum AppError {
     ServiceUnavailable(String),
 }
 
+fn as_sqlx_error(err: &sea_orm::DbErr) -> Option<&sea_orm::SqlxError> {
+    let (sea_orm::DbErr::Conn(runtime_err)
+    | sea_orm::DbErr::Exec(runtime_err)
+    | sea_orm::DbErr::Query(runtime_err)) = err
+    else {
+        return None;
+    };
+    let sea_orm::RuntimeErr::SqlxError(sqlx_err) = runtime_err else {
+        return None;
+    };
+    Some(sqlx_err.as_ref())
+}
+
+/// Returns `true` when `err` represents a unique-constraint violation reported by the underlying
+/// `SQLx` driver.
+#[must_use]
+pub fn is_unique_constraint_violation(err: &sea_orm::DbErr) -> bool {
+    matches!(
+        as_sqlx_error(err),
+        Some(sea_orm::SqlxError::Database(db_err)) if db_err.is_unique_violation()
+    )
+}
+
+/// Default retry budget for transient `SQLite` lock contention (`SQLITE_BUSY`/`SQLITE_LOCKED`)
+/// and pool timeouts around short write transactions.
+pub const DEFAULT_LOCK_RETRY_ATTEMPTS: usize = 3;
+
+/// Opens a database transaction, using `BEGIN IMMEDIATE` on `SQLite` to avoid write-upgrade
+/// deadlocks (`SQLITE_BUSY`) while remaining backend-portable for `PostgreSQL` and `MySQL`.
+///
+/// # Errors
+///
+/// Returns [`sea_orm::DbErr`] if acquiring a connection or starting the transaction fails.
+pub async fn begin_immediate_tx(
+    db: &sea_orm::DatabaseConnection,
+) -> Result<sea_orm::DatabaseTransaction, sea_orm::DbErr> {
+    use sea_orm::{DbBackend, SqliteTransactionMode, TransactionOptions, TransactionTrait as _};
+    db.begin_with_options(TransactionOptions {
+        sqlite_transaction_mode: (db.get_database_backend() == DbBackend::Sqlite)
+            .then_some(SqliteTransactionMode::Immediate),
+        ..Default::default()
+    })
+    .await
+}
+
+/// Runs an async database operation up to `max_attempts` times, sleeping with linear backoff
+/// (`50ms * attempt`) when [`is_transient_lock_error`] reports a transient lock.
+///
+/// # Errors
+///
+/// Returns the last [`sea_orm::DbErr`] when retries are exhausted or a non-transient error occurs.
+pub async fn retry_on_transient_lock<T, F, Fut>(
+    max_attempts: usize,
+    mut op: F,
+) -> Result<T, sea_orm::DbErr>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, sea_orm::DbErr>>,
+{
+    let limit = max_attempts.max(1);
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(err) if is_transient_lock_error(&err) && attempt < limit => {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    50 * u64::try_from(attempt).unwrap_or(1),
+                ))
+                .await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Returns `true` when `err` represents a transient lock contention or connection pool timeout
 /// (`SQLITE_BUSY`/`SQLITE_LOCKED` including extended codes, `PoolTimedOut`, `ConnectionAcquire`,
 /// or `PostgreSQL` lock/deadlock SQLSTATEs).
@@ -66,18 +142,9 @@ pub fn is_transient_lock_error(err: &sea_orm::DbErr) -> bool {
     if matches!(err, sea_orm::DbErr::ConnectionAcquire(_)) {
         return true;
     }
-    let (sea_orm::DbErr::Conn(runtime_err)
-    | sea_orm::DbErr::Exec(runtime_err)
-    | sea_orm::DbErr::Query(runtime_err)) = err
-    else {
-        return false;
-    };
-    let sea_orm::RuntimeErr::SqlxError(sqlx_err) = runtime_err else {
-        return false;
-    };
-    match sqlx_err.as_ref() {
-        sea_orm::SqlxError::PoolTimedOut => true,
-        sea_orm::SqlxError::Database(db_err) => match db_err.code().as_deref() {
+    match as_sqlx_error(err) {
+        Some(sea_orm::SqlxError::PoolTimedOut) => true,
+        Some(sea_orm::SqlxError::Database(db_err)) => match db_err.code().as_deref() {
             Some("55P03" | "40001" | "40P01") => true,
             Some(code) => code.parse::<u32>().is_ok_and(|n| matches!(n & 0xFF, 5 | 6)),
             None => false,

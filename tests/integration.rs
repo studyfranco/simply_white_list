@@ -2103,3 +2103,183 @@ async fn rate_limiter_enforces_429_and_delete_key_returns_owned_links_details() 
         assert_eq!(r.status(), expected);
     }
 }
+
+#[tokio::test]
+async fn duplicate_and_concurrent_group_grants_return_409_with_single_audit_entry() {
+    let h = Arc::new(TestHarness::spawn(false).await);
+    let (d_id, _, _) = h.create_daughter("GroupRaceChild", &["vpn_users"]).await;
+
+    let (dup_st, dup_body) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::POST,
+            &format!("/api/keys/{d_id}/groups"),
+            Some(json!({ "group_name": "vpn_users" })),
+            None,
+        )
+        .await;
+    assert_eq!(dup_st, StatusCode::CONFLICT, "{dup_body}");
+    assert!(dup_body["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(6));
+    let mut handles = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let h_ref = Arc::clone(&h);
+        let b_ref = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            b_ref.wait().await;
+            h_ref
+                .signed_json(
+                    &h_ref.master_key,
+                    &h_ref.master_secret,
+                    Method::POST,
+                    &format!("/api/keys/{d_id}/groups"),
+                    Some(json!({ "group_name": "lab_access" })),
+                    None,
+                )
+                .await
+        }));
+    }
+
+    let mut created = 0usize;
+    let mut conflicts = 0usize;
+    for handle in handles {
+        let (st, body) = handle.await.expect("join");
+        match st {
+            StatusCode::CREATED => created += 1,
+            StatusCode::CONFLICT => conflicts += 1,
+            other => panic!("Unexpected status {other}: {body}"),
+        }
+    }
+    assert_eq!(created, 1);
+    assert_eq!(conflicts, 5);
+
+    let (perms_st, perms) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::GET,
+            &format!("/api/keys/{d_id}/groups"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(perms_st, StatusCode::OK);
+    let lab_count = perms
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|p| p["vault_group_name"] == "lab_access")
+        .count();
+    assert_eq!(lab_count, 1);
+
+    let (audit_st, logs) =
+        query_audit_master(&h, "/api/audit-logs?action=GROUP_PERMISSION_GRANT").await;
+    assert_eq!(audit_st, StatusCode::OK);
+    let lab_audits = logs["logs"]
+        .as_array()
+        .expect("logs array")
+        .iter()
+        .filter(|entry| entry["details"] == "group=lab_access")
+        .count();
+    assert_eq!(lab_audits, 1);
+}
+
+#[tokio::test]
+async fn ttl_overflow_returns_400_and_unreachable_vault_502_omits_url() {
+    let h = TestHarness::spawn(false).await;
+
+    let (ttl_st, ttl_body) = h
+        .signed_json(
+            &h.master_key,
+            &h.master_secret,
+            Method::POST,
+            "/api/links",
+            Some(json!({
+                "group_name": "vpn_users",
+                "welcome_message": "Overflow check",
+                "ttl_hours": 2_562_047_788_015_216_i64
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(ttl_st, StatusCode::BAD_REQUEST, "{ttl_body}");
+    assert!(ttl_body["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let (_, link_token) = h
+        .create_link(
+            &h.master_key,
+            &h.master_secret,
+            json!({
+                "group_name": "vpn_users",
+                "welcome_message": "Secret on dead vault",
+                "allow_private_ips": true,
+                "max_uses": 1
+            }),
+        )
+        .await;
+
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead_addr = dead_listener.local_addr().expect("addr");
+    drop(dead_listener);
+
+    let mut dead_cfg = h.state.config.clone();
+    dead_cfg.vault_base_url = Some(format!("http://{dead_addr}"));
+    let dead_vault =
+        simply_white_list::vault_client::VaultClient::from_config(&dead_cfg).expect("vault client");
+    let dead_state = simply_white_list::state::AppState::from_parts(
+        h.state.db.clone(),
+        dead_cfg,
+        h.state.cipher.clone(),
+        h.state.master_pin.clone(),
+        dead_vault,
+    );
+    let dead_app = create_app(dead_state).into_make_service_with_connect_info::<SocketAddr>();
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let app_addr = app_listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(app_listener, dead_app).await;
+    });
+
+    let dead_port = dead_addr.port().to_string();
+    let ts = OffsetDateTime::now_utc().unix_timestamp();
+    let sig = sign_canonical_v1(
+        &h.master_secret,
+        "GET",
+        "/api/vault-groups",
+        &ts.to_string(),
+        b"",
+    )
+    .expect("sign");
+    let groups_resp = h
+        .http
+        .get(format!("http://{app_addr}/api/vault-groups"))
+        .header("X-API-Key", &h.master_key)
+        .header("X-Timestamp", ts.to_string())
+        .header("X-Signature-256", sig)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(groups_resp.status(), StatusCode::BAD_GATEWAY);
+    let groups_text = groups_resp.text().await.expect("text");
+    assert!(!groups_text.contains(&dead_port), "{groups_text}");
+    assert!(!groups_text.contains("127.0.0.1"), "{groups_text}");
+    assert!(!groups_text.contains("http://"), "{groups_text}");
+
+    let sub_resp = h
+        .http
+        .post(format!(
+            "http://{app_addr}/public/links/{link_token}/submit"
+        ))
+        .header("X-Forwarded-For", "10.44.55.66")
+        .json(&json!({ "visitor_name": "VaultDown" }))
+        .send()
+        .await
+        .expect("submit");
+    assert_eq!(sub_resp.status(), StatusCode::BAD_GATEWAY);
+    let sub_text = sub_resp.text().await.expect("text");
+    assert!(!sub_text.contains(&dead_port), "{sub_text}");
+    assert!(!sub_text.contains("127.0.0.1"), "{sub_text}");
+    assert!(!sub_text.contains("http://"), "{sub_text}");
+}
