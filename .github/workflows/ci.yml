@@ -9,20 +9,25 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   quality-and-traceability:
     name: Quality & Traceability
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache Cargo artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -43,7 +48,7 @@ jobs:
 
       - name: Security audit
         run: |
-          [ -f Cargo.lock ] || cargo generate-lockfile --quiet
+          rm -f Cargo.lock && cargo generate-lockfile --quiet
           cargo audit --deny warnings
 
       - name: Verify black-box Python syntax (API & UI)
@@ -57,15 +62,17 @@ jobs:
     needs: quality-and-traceability
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache Cargo artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -86,15 +93,17 @@ jobs:
     needs: [quality-and-traceability, unit-and-integration]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache Cargo artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/
@@ -105,7 +114,7 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Install Chrome
-        uses: browser-actions/setup-chrome@v2
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
         id: chrome
 
       - name: Build binary
@@ -119,5 +128,11 @@ jobs:
           SIMPLY_WHITE_LIST_BIN: ${{ github.workspace }}/target/debug/simply_white_list
         run: PYTHONDONTWRITEBYTECODE=1 CHROMIUM_NO_SANDBOX=1 python3 -B tests_blackbox/run_blackbox.py
 
-      - name: Verify E2E script readiness
-        run: bash -n scripts/test_e2e.sh && echo "Live cross-repo test_e2e.sh verified externally with sibling simply_ip_vault"
+      # Cross-repo prerequisite: scripts/test_e2e.sh boots a real sibling ../simply_ip_vault
+      # checkout (or $SIMPLY_IP_VAULT_DIR), which is not present in standalone GitHub CI.
+      # Standalone CI therefore validates shell syntax only; live cross-repo E2E execution
+      # must run in a multi-repo environment containing both simply_white_list and simply_ip_vault.
+      - name: Verify E2E script syntax (cross-repo sibling simply_ip_vault required for live run)
+        run: |
+          bash -n scripts/test_e2e.sh
+          echo "NOTE: scripts/test_e2e.sh syntax OK; live execution requires sibling ../simply_ip_vault (SIMPLY_IP_VAULT_DIR), unavailable in standalone GitHub CI."
