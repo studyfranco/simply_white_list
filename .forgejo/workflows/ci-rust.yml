@@ -3,8 +3,35 @@ name: CI Rust
 on:
   push:
     branches: [master, main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'static/**'
+      - 'tests_blackbox/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'vendor/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'Dockerfile*'
   pull_request:
     branches: [master, main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'static/**'
+      - 'tests_blackbox/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'vendor/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'Dockerfile*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,6 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Fetch dependencies
@@ -132,12 +160,14 @@ jobs:
           fi
 
       - name: Dispatch Layer 2 (CI E2E) if all peer checks passed
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
         env:
           API_TOKEN: ${{ github.token }}
           REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          SELF_CONTEXT: "CI Rust / rust (push)"
           DISPATCH_REF: master
-          WAIT_CONTEXTS: "CI Web / web (push),CI Fmt / fmt (push),CI Audit / audit (push)"
           DISPATCH_WORKFLOWS: "ci-e2e.yml"
           DISPATCH_TARGET_RUN_TITLES: "CI E2E"
         run: node scripts/ci-dispatch.mjs

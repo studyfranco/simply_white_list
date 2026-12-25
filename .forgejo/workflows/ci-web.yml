@@ -3,8 +3,31 @@ name: CI Web
 on:
   push:
     branches: [master, main]
+    paths:
+      - 'static/**'
+      - 'public/**'
+      - 'frontend/**'
+      - '**/*.html'
+      - '**/*.css'
+      - '**/*.js'
+      - 'scripts/ci-dispatch.mjs'
+      - 'tests_blackbox/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
   pull_request:
     branches: [master, main]
+    paths:
+      - 'static/**'
+      - 'public/**'
+      - 'frontend/**'
+      - '**/*.html'
+      - '**/*.css'
+      - '**/*.js'
+      - 'scripts/ci-dispatch.mjs'
+      - 'tests_blackbox/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,6 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Static assets and black-box Python syntax
@@ -35,12 +59,14 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py
 
       - name: Dispatch Layer 2 (CI E2E) if all peer checks passed
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
         env:
           API_TOKEN: ${{ github.token }}
           REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          SELF_CONTEXT: "CI Web / web (push)"
           DISPATCH_REF: master
-          WAIT_CONTEXTS: "CI Rust / rust (push),CI Fmt / fmt (push),CI Audit / audit (push)"
           DISPATCH_WORKFLOWS: "ci-e2e.yml"
           DISPATCH_TARGET_RUN_TITLES: "CI E2E"
         run: node scripts/ci-dispatch.mjs

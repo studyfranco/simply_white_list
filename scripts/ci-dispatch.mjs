@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-// Dispatch Forgejo workflow(s) once all peer Layer checks/runs are success.
+// Dispatch Forgejo workflow(s) once all expected peer Layer checks/runs are success.
+import { execFileSync } from 'node:child_process';
+
 const {
   GITHUB_SERVER_URL,
   GITHUB_REPOSITORY,
   HEAD_SHA,
   GITHUB_SHA,
+  BEFORE_SHA = '',
+  EVENT_NAME = '',
+  SELF_CONTEXT = '',
   API_TOKEN,
   REG_TOKEN,
   WAIT_CONTEXTS = '',
@@ -131,11 +136,89 @@ async function dispatchOne(file) {
   throw lastErr || new Error(`Failed to dispatch ${file}`);
 }
 
+const ALL_LAYER1_CONTEXTS = [
+  'CI Rust / rust (push)',
+  'CI Fmt / fmt (push)',
+  'CI Audit / audit (push)',
+  'CI Web / web (push)',
+];
+
+const ZERO_SHA = '0000000000000000000000000000000000000000';
+// Keep these regexes strictly synced with `on.push.paths` in .forgejo/workflows/ci-*.yml.
+const DOC_ONLY_RE = /^(?:README\.md|AGENT\.MD|docs\/.*|.*\.md|[^/]+\.svg)$/;
+const RUST_FMT_RE = /^(?:src\/|tests\/|Cargo\.toml$|Cargo\.lock$|\.cargo\/|vendor\/|\.forgejo\/workflows\/|\.github\/workflows\/|scripts\/|Dockerfile)/;
+const AUDIT_RE = /^(?:src\/|tests\/|Cargo\.toml$|Cargo\.lock$|\.cargo\/|vendor\/|\.forgejo\/workflows\/|\.github\/workflows\/|scripts\/|Dockerfile|docker-compose\.yml$|\.githooks\/|README\.md$|AGENT\.MD$|docs\/|.*\.md$|[^/]+\.svg$)/;
+const WEB_RE = /^(?:static\/|public\/|frontend\/|.*\.html$|.*\.css$|.*\.js$|scripts\/ci-dispatch\.mjs$|tests_blackbox\/|\.forgejo\/workflows\/|\.github\/workflows\/)/;
+const RUST_BUILD_RE = /^(?:src\/|tests\/|static\/|tests_blackbox\/|Cargo\.toml$|Cargo\.lock$|\.cargo\/|vendor\/|\.forgejo\/workflows\/|\.github\/workflows\/|scripts\/|Dockerfile)/;
+
+function resolveExpectedPeers() {
+  if (waitCtxs.length > 0) {
+    return { shouldDispatch: true, peers: waitCtxs };
+  }
+  const selfCtx = SELF_CONTEXT.trim();
+  const fullPeers = ALL_LAYER1_CONTEXTS.filter((c) => c !== selfCtx);
+
+  if (EVENT_NAME !== 'push' || !/^[0-9a-f]{40}$/i.test(BEFORE_SHA) || BEFORE_SHA === ZERO_SHA) {
+    console.log('Full Layer 1 peer check required (non-push or unavailable BEFORE_SHA).');
+    return { shouldDispatch: true, peers: fullPeers };
+  }
+
+  let files = [];
+  try {
+    const out = execFileSync(
+      'git',
+      ['-c', 'core.quotepath=false', 'diff', '--no-renames', '--name-only', BEFORE_SHA, sha],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    files = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  } catch (err) {
+    console.log(`git diff unavailable (${err.message}); falling back to all Layer 1 peers.`);
+    return { shouldDispatch: true, peers: fullPeers };
+  }
+
+  if (files.length === 0) {
+    console.log('Empty diff; falling back to all Layer 1 peers.');
+    return { shouldDispatch: true, peers: fullPeers };
+  }
+
+  if (files.every((f) => DOC_ONLY_RE.test(f))) {
+    console.log('Docs/SVG-only diff; skipping Layer 2 (CI E2E) dispatch.');
+    return { shouldDispatch: false, peers: [] };
+  }
+
+  const needRust = files.some((f) => RUST_BUILD_RE.test(f));
+  const needFmt = files.some((f) => RUST_FMT_RE.test(f));
+  const needWeb = files.some((f) => WEB_RE.test(f));
+  const needAudit = files.some((f) => AUDIT_RE.test(f));
+
+  if (!needRust) {
+    console.log('No Rust/UI/E2E runtime files changed; skipping Layer 2 (CI E2E) dispatch.');
+    return { shouldDispatch: false, peers: [] };
+  }
+
+  const expected = [];
+  if (needRust) expected.push('CI Rust / rust (push)');
+  if (needFmt) expected.push('CI Fmt / fmt (push)');
+  if (needAudit) expected.push('CI Audit / audit (push)');
+  if (needWeb) expected.push('CI Web / web (push)');
+  const peers = expected.filter((c) => c !== selfCtx);
+  console.log(`Path-filtered Layer 1 peers for ${files.length} changed file(s): ${peers.join(', ') || '(none)'}`);
+  return { shouldDispatch: true, peers };
+}
+
 async function main() {
+  const { shouldDispatch, peers: expectedCtxs } = resolveExpectedPeers();
+  if (!shouldDispatch) {
+    return;
+  }
+
   let byCtx = new Map();
   let byTitle = new Map();
 
-  if (waitCtxs.length > 0 || targetCtxs.some(Boolean)) {
+  if (expectedCtxs.length > 0 || targetCtxs.some(Boolean)) {
     const statusUrl = `${serverBase}/api/v1/repos/${GITHUB_REPOSITORY}/commits/${sha}/status`;
     const body = await fetchJsonWithFallback(statusUrl);
     byCtx = new Map((body.statuses || []).map((s) => [s.context, (s.status || 'missing').toLowerCase()]));
@@ -144,7 +227,7 @@ async function main() {
     byTitle = await fetchRunsByTitle(sha, [...waitTitles, ...targetTitles]);
   }
 
-  for (const ctx of waitCtxs) {
+  for (const ctx of expectedCtxs) {
     const st = byCtx.get(ctx) || 'missing';
     console.log(`Peer status ${ctx}: ${st}`);
     if (st !== 'success') {

@@ -3,8 +3,47 @@ name: CI Audit
 on:
   push:
     branches: [master, main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'vendor/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'Dockerfile*'
+      - 'README.md'
+      - 'AGENT.MD'
+      - 'docs/**'
+      - 'docker-compose.yml'
+      - '.githooks/**'
+      - '**/*.md'
+      - 'docs/**/*.svg'
+      - '*.svg'
   pull_request:
     branches: [master, main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'vendor/**'
+      - '.forgejo/workflows/**'
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'Dockerfile*'
+      - 'README.md'
+      - 'AGENT.MD'
+      - 'docs/**'
+      - 'docker-compose.yml'
+      - '.githooks/**'
+      - '**/*.md'
+      - 'docs/**/*.svg'
+      - '*.svg'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,15 +59,49 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: RustSec audit, traceability, and banned crate check
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          ./scripts/verify_req_traceability.sh
+
+          base_sha=""
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            base_sha="$BEFORE_SHA"
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base_sha="$PR_BASE_SHA"
+          fi
+
+          run_rust_audit=1
+          if [[ -n "$base_sha" && "$base_sha" =~ ^[0-9a-fA-F]{40}$ && "$base_sha" != "0000000000000000000000000000000000000000" && "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            if changed="$(git -c core.quotepath=false diff --no-renames --name-only "$base_sha" "$HEAD_SHA" 2>/dev/null)" && [[ -n "$changed" ]]; then
+              run_rust_audit=0
+              while IFS= read -r f; do
+                case "$f" in
+                  README.md|AGENT.MD|docs/*|*.md) ;;
+                  */*.svg) run_rust_audit=1; break ;;
+                  *.svg) ;;
+                  *) run_rust_audit=1; break ;;
+                esac
+              done <<< "$changed"
+            fi
+          fi
+
+          if [[ "$run_rust_audit" -eq 0 ]]; then
+            echo "Docs/SVG-only change: skipping RustSec cargo audit & chrono tree check."
+            exit 0
+          fi
+
           rm -f Cargo.lock && cargo generate-lockfile --quiet
           cargo audit --deny warnings
-          ./scripts/verify_req_traceability.sh
 
           err_file="$(mktemp)"
           trap 'rm -f -- "$err_file"' EXIT
@@ -40,12 +113,14 @@ jobs:
           fi
 
       - name: Dispatch Layer 2 (CI E2E) if all peer checks passed
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
         env:
           API_TOKEN: ${{ github.token }}
           REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          SELF_CONTEXT: "CI Audit / audit (push)"
           DISPATCH_REF: master
-          WAIT_CONTEXTS: "CI Rust / rust (push),CI Web / web (push),CI Fmt / fmt (push)"
           DISPATCH_WORKFLOWS: "ci-e2e.yml"
           DISPATCH_TARGET_RUN_TITLES: "CI E2E"
         run: node scripts/ci-dispatch.mjs

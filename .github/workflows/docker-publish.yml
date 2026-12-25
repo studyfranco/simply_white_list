@@ -10,8 +10,21 @@ on:
     branches: [ "main", "master" ]
     # Publish semver tags as releases.
     tags: [ 'v*.*.*' ]
+    paths-ignore:
+      - 'README.md'
+      - 'AGENT.MD'
+      - 'docs/**'
+      - '**/*.md'
+      - 'docs/**/*.svg'
   pull_request:
     branches: [ "main", "master" ]
+    paths-ignore:
+      - 'README.md'
+      - 'AGENT.MD'
+      - 'docs/**'
+      - '**/*.md'
+      - 'docs/**/*.svg'
+  workflow_dispatch:
 
 env:
   # Use docker.io for Docker Hub if empty
