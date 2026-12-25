@@ -28,7 +28,8 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::HeaderValue;
 use axum::http::header::{
-    CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    X_FRAME_OPTIONS,
 };
 use axum::middleware::{self as axum_mw, Next};
 use axum::response::Response;
@@ -191,7 +192,7 @@ pub fn create_app(state: AppState) -> Router {
 /// Default Content-Security-Policy applied to all responses unless a route (such as `/l/{token}`)
 /// sets a route-specific policy (e.g. extending `connect-src` with configured dual-stack probe
 /// origins).
-pub const GLOBAL_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+pub const GLOBAL_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 /// Builds a Content-Security-Policy matching [`GLOBAL_CSP`] while allowing the provided
 /// `connect-src` origins (in addition to `'self'`).
@@ -207,6 +208,7 @@ pub fn build_csp_with_connect_src(extra_origins: &[String]) -> String {
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers
@@ -221,5 +223,10 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     headers
         .entry(REFERRER_POLICY)
         .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    if is_api {
+        headers
+            .entry(CACHE_CONTROL)
+            .or_insert_with(|| HeaderValue::from_static("no-store"));
+    }
     resp
 }

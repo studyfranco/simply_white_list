@@ -41,9 +41,59 @@ pub const DEFAULT_API_RATE_LIMIT_PER_MINUTE: u32 = 300;
 pub fn get_secret_or_env(var_name: &str) -> Result<Option<String>, String> {
     read_secret_or_env_with(
         var_name,
-        &|name| env::var(name).ok(),
+        &|name| match env::var_os(name) {
+            Some(val) => val
+                .into_string()
+                .map(Some)
+                .map_err(|_| format!("{name} is not valid UTF-8")),
+            None => Ok(None),
+        },
         Path::new("/run/secrets"),
     )
+}
+
+fn open_secret_file_hardened(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "riscv64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        const LINUX_O_NONBLOCK: i32 = 0o4000;
+        const LINUX_O_NOFOLLOW: i32 = 0o400_000;
+        const LINUX_O_CLOEXEC: i32 = 0o2_000_000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK | LINUX_O_CLOEXEC)
+            .open(path)
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        const LINUX_O_NONBLOCK: i32 = 0o4000;
+        const LINUX_O_NOFOLLOW: i32 = 0o100_000;
+        const LINUX_O_CLOEXEC: i32 = 0o2_000_000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK | LINUX_O_CLOEXEC)
+            .open(path)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        )
+    )))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
+        std::fs::File::open(path)
+    }
 }
 
 fn read_bounded_secret_file(
@@ -52,10 +102,21 @@ fn read_bounded_secret_file(
 ) -> Result<Result<String, std::io::ErrorKind>, String> {
     use std::io::Read;
 
-    let file = match std::fs::File::open(path) {
+    let file = match open_secret_file_hardened(path) {
         Ok(f) => f,
         Err(err) => return Ok(Err(err.kind())),
     };
+    let metadata = file.metadata().map_err(|err| {
+        format!(
+            "{label} secret file metadata could not be read ({})",
+            err.kind()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "{label} secret file is not a regular file (NotRegularFile)"
+        ));
+    }
     let mut buf = Vec::new();
     file.take(MAX_SECRET_FILE_BYTES + 1)
         .read_to_end(&mut buf)
@@ -80,10 +141,10 @@ fn read_secret_or_env_with<F>(
     secrets_dir: &Path,
 ) -> Result<Option<String>, String>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Result<Option<String>, String>,
 {
     let file_var = format!("{var_name}_FILE");
-    if let Some(raw_path) = get_env(&file_var) {
+    if let Some(raw_path) = get_env(&file_var)? {
         let trimmed_path = raw_path.trim();
         if !trimmed_path.is_empty() {
             return match read_bounded_secret_file(&file_var, Path::new(trimmed_path))? {
@@ -107,7 +168,7 @@ where
         }
     }
 
-    Ok(get_env(var_name)
+    Ok(get_env(var_name)?
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty()))
 }
@@ -792,7 +853,7 @@ where
     match env_non_empty(name) {
         Some(raw) => raw
             .parse::<T>()
-            .map_err(|err| format!("Invalid integer for {name}='{raw}': {err}")),
+            .map_err(|err| format!("Invalid value for {name}='{raw}': {err}")),
         None => Ok(default),
     }
 }
@@ -845,7 +906,7 @@ mod tests {
         assert_eq!(
             read_secret_or_env_with(
                 "VAULT_API_KEY",
-                &|k: &str| env_map.get(k).cloned(),
+                &|k: &str| Ok(env_map.get(k).cloned()),
                 dir.path()
             )
             .expect("ok")
@@ -857,7 +918,7 @@ mod tests {
         assert_eq!(
             read_secret_or_env_with(
                 "VAULT_API_KEY",
-                &|k: &str| env_map.get(k).cloned(),
+                &|k: &str| Ok(env_map.get(k).cloned()),
                 dir.path()
             )
             .expect("ok")
@@ -869,7 +930,7 @@ mod tests {
         assert_eq!(
             read_secret_or_env_with(
                 "VAULT_API_KEY",
-                &|k: &str| env_map.get(k).cloned(),
+                &|k: &str| Ok(env_map.get(k).cloned()),
                 dir.path()
             )
             .expect("ok")
@@ -900,7 +961,7 @@ mod tests {
         assert!(
             read_secret_or_env_with(
                 "VAULT_API_KEY",
-                &|k: &str| env_map.get(k).cloned(),
+                &|k: &str| Ok(env_map.get(k).cloned()),
                 dir.path()
             )
             .is_err()
@@ -914,7 +975,7 @@ mod tests {
         assert!(
             read_secret_or_env_with(
                 "VAULT_API_KEY",
-                &|k: &str| env_map.get(k).cloned(),
+                &|k: &str| Ok(env_map.get(k).cloned()),
                 dir.path()
             )
             .is_err()
@@ -928,7 +989,7 @@ mod tests {
         assert!(
             read_secret_or_env_with(
                 "VAULT_API_KEY",
-                &|k: &str| env_map.get(k).cloned(),
+                &|k: &str| Ok(env_map.get(k).cloned()),
                 dir.path()
             )
             .is_err()
@@ -939,7 +1000,7 @@ mod tests {
         assert_eq!(
             read_secret_or_env_with(
                 "VAULT_API_KEY",
-                &|k: &str| env_map.get(k).cloned(),
+                &|k: &str| Ok(env_map.get(k).cloned()),
                 dir.path()
             )
             .expect("ok")
@@ -961,7 +1022,7 @@ mod tests {
         assert!(
             read_secret_or_env_with(
                 "VAULT_API_KEY",
-                &|k: &str| env_map.get(k).cloned(),
+                &|k: &str| Ok(env_map.get(k).cloned()),
                 dir.path()
             )
             .is_err()
@@ -979,7 +1040,7 @@ mod tests {
         assert_eq!(
             read_secret_or_env_with(
                 "VAULT_API_KEY",
-                &|k: &str| env_map.get(k).cloned(),
+                &|k: &str| Ok(env_map.get(k).cloned()),
                 dir.path()
             )
             .expect("ok")
@@ -992,7 +1053,7 @@ mod tests {
         assert!(
             read_secret_or_env_with(
                 "VAULT_API_KEY",
-                &|k: &str| env_map.get(k).cloned(),
+                &|k: &str| Ok(env_map.get(k).cloned()),
                 dir.path()
             )
             .is_err()
@@ -1004,7 +1065,7 @@ mod tests {
         assert!(
             read_secret_or_env_with(
                 "VAULT_API_KEY",
-                &|k: &str| env_map.get(k).cloned(),
+                &|k: &str| Ok(env_map.get(k).cloned()),
                 dir.path()
             )
             .is_err()

@@ -781,21 +781,21 @@ mod tests {
     fn link_csp_includes_deduplicated_probe_origins() {
         assert_eq!(
             build_link_csp(None, None),
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         );
         assert_eq!(
             build_link_csp(
                 Some("https://probe4.example.com:8443/public/probe?foo=1"),
                 Some("http://[2001:db8::1]:3004/public/probe"),
             ),
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://probe4.example.com:8443 http://[2001:db8::1]:3004; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://probe4.example.com:8443 http://[2001:db8::1]:3004; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         );
         assert_eq!(
             build_link_csp(
                 Some("https://PROBE.example.com/public/probe"),
                 Some("https://probe.example.com:443/other"),
             ),
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://probe.example.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://probe.example.com; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         );
     }
 }

@@ -132,25 +132,39 @@ where
 }
 
 /// Returns `true` when `err` represents a transient lock contention or connection pool timeout
-/// (`SQLITE_BUSY`/`SQLITE_LOCKED` including extended codes, `PoolTimedOut`, `ConnectionAcquire`,
-/// or `PostgreSQL` lock/deadlock SQLSTATEs).
+/// (`SQLITE_BUSY`/`SQLITE_LOCKED` including extended codes, `PoolTimedOut`, `PoolClosed`,
+/// `ConnectionAcquire`, `MySQL` contention codes `1205`/`1213`/`3572`, or `PostgreSQL`
+/// lock/deadlock SQLSTATEs).
 ///
 /// Such failures should yield `503 Service Unavailable` so clients (and `CANONICAL_V1` callers
 /// after replay unrecord) know retrying is safe.
 #[must_use]
 pub fn is_transient_lock_error(err: &sea_orm::DbErr) -> bool {
+    use sea_orm::{SqlxMySqlError, SqlxPostgresError, SqlxSqliteError};
+
     if matches!(err, sea_orm::DbErr::ConnectionAcquire(_)) {
         return true;
     }
     match as_sqlx_error(err) {
-        Some(sea_orm::SqlxError::PoolTimedOut) => true,
-        Some(sea_orm::SqlxError::Database(db_err)) => match db_err.code().as_deref() {
-            Some("55P03" | "40001" | "40P01") => true,
-            Some(code) => code.parse::<u32>().is_ok_and(|n| matches!(n & 0xFF, 5 | 6)),
-            None => false,
-        },
+        Some(sea_orm::SqlxError::PoolTimedOut | sea_orm::SqlxError::PoolClosed) => true,
+        Some(sea_orm::SqlxError::Database(db_err)) => {
+            if let Some(mysql) = db_err.try_downcast_ref::<SqlxMySqlError>() {
+                return is_mysql_contention(mysql.number());
+            }
+            if let Some(postgres) = db_err.try_downcast_ref::<SqlxPostgresError>() {
+                return matches!(postgres.code(), "55P03" | "40001" | "40P01");
+            }
+            db_err.try_downcast_ref::<SqlxSqliteError>().is_some()
+                && db_err.code().is_some_and(|code| {
+                    code.parse::<u32>().is_ok_and(|n| matches!(n & 0xFF, 5 | 6))
+                })
+        }
         _ => false,
     }
+}
+
+fn is_mysql_contention(number: u16) -> bool {
+    matches!(number, 1205 | 1213 | 3572) // Lock wait timeout, deadlock, NOWAIT conflict.
 }
 
 impl IntoResponse for AppError {
@@ -160,8 +174,10 @@ impl IntoResponse for AppError {
                 let mut map = serde_json::Map::new();
                 map.insert("error".to_owned(), Value::String(message));
                 if let Value::Object(extra) = details {
-                    for (k, v) in extra {
-                        map.insert(k, v);
+                    for (key, value) in extra {
+                        if key != "error" {
+                            map.insert(key, value);
+                        }
                     }
                 }
                 (StatusCode::CONFLICT, Json(Value::Object(map))).into_response()
@@ -233,11 +249,46 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
 
+        let pool_closed = DbErr::Conn(RuntimeErr::SqlxError(std::sync::Arc::new(
+            SqlxError::PoolClosed,
+        )));
+        assert!(is_transient_lock_error(&pool_closed));
+        assert_eq!(
+            AppError::Database(pool_closed).into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
         let syntax_err = DbErr::Custom("non-transient failure".to_owned());
         assert!(!is_transient_lock_error(&syntax_err));
         assert_eq!(
             AppError::Database(syntax_err).into_response().status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn mysql_uses_native_contention_numbers() {
+        for code in [1205, 1213, 3572] {
+            assert!(is_mysql_contention(code));
+        }
+        for code in [5, 261, 1062, 1452] {
+            assert!(!is_mysql_contention(code));
+        }
+    }
+
+    #[tokio::test]
+    async fn conflict_with_details_preserves_error_message() {
+        let resp = AppError::ConflictWithDetails {
+            message: "canonical conflict".to_owned(),
+            details: json!({ "error": "overridden", "field": "kept" }),
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024)
+            .await
+            .expect("body");
+        let parsed: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(parsed["error"], "canonical conflict");
+        assert_eq!(parsed["field"], "kept");
     }
 }

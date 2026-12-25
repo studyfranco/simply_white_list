@@ -185,7 +185,17 @@ jobs:
         env:
           DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
         run: |
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") $(printf '%s/%s@sha256:%s ' "${REGISTRY}" "${IMAGE_NAME}" *)
+          set -euo pipefail
+          shopt -s nullglob
+          mapfile -t tag_args < <(jq -cr '.tags[] | ("-t", .)' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          (( ${#tag_args[@]} > 0 )) || { echo "ERROR: No Docker tags generated." >&2; exit 1; }
+          digest_refs=()
+          for digest_file in *; do
+            [[ "$digest_file" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: Invalid digest artifact name." >&2; exit 1; }
+            digest_refs+=("${REGISTRY}/${IMAGE_NAME}@sha256:${digest_file}")
+          done
+          (( ${#digest_refs[@]} > 0 )) || { echo "ERROR: No digest artifacts found." >&2; exit 1; }
+          docker buildx imagetools create "${tag_args[@]}" "${digest_refs[@]}"
 
       - name: Inspect image
         env:

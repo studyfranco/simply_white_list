@@ -2320,6 +2320,13 @@ async fn security_headers_apply_globally_and_link_page_allows_probe_origins() {
             Some(simply_white_list::GLOBAL_CSP),
             "{path}"
         );
+        if path.starts_with("/api/") {
+            assert_eq!(
+                headers.get("cache-control").and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{path}"
+            );
+        }
     }
 
     let mut probe_cfg = h.state.config.clone();
@@ -2353,7 +2360,7 @@ async fn security_headers_apply_globally_and_link_page_allows_probe_origins() {
         .expect("csp header");
     assert_eq!(
         csp,
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://probe4.example.com:8443 https://[2001:db8::42]; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://probe4.example.com:8443 https://[2001:db8::42]; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
     );
     assert_eq!(
         link_resp
