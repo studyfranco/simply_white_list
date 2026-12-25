@@ -333,7 +333,9 @@ fn manifest_level<'a>(tokens: &[Token<'a>]) -> Option<&'a str> {
     })
 }
 
-fn manifest_policy(manifest: &str) -> Result<(), &'static str> {
+fn parse_manifest_entries(
+    manifest: &str,
+) -> Result<BTreeMap<(String, String), Vec<Token<'_>>>, &'static str> {
     let mut section = String::new();
     let mut entries = BTreeMap::new();
     let mut lines = manifest.lines();
@@ -372,6 +374,11 @@ fn manifest_policy(manifest: &str) -> Result<(), &'static str> {
             entries.insert((section.clone(), key), value);
         }
     }
+    Ok(entries)
+}
+
+fn manifest_policy(manifest: &str) -> Result<(), &'static str> {
+    let entries = parse_manifest_entries(manifest)?;
 
     let value = |section: &str, key: &str| {
         entries
@@ -393,8 +400,10 @@ fn manifest_policy(manifest: &str) -> Result<(), &'static str> {
     {
         return Err("package must use edition 2024 without a rust-version key");
     }
-    if lint("[lints.rust]", "unsafe_code") != Some("forbid") {
-        return Err("unsafe_code must be forbidden");
+    if lint("[lints.rust]", "unsafe_code") != Some("forbid")
+        || lint("[lints.rust]", "missing_docs") != Some("warn")
+    {
+        return Err("unsafe_code must be forbidden and missing_docs must be warned");
     }
     if ["all", "pedantic"]
         .iter()
@@ -449,6 +458,7 @@ fn manifest_policy_rejects_regressions() {
 edition = "2024" # Keep the edition current.
 [lints.rust]
 unsafe_code = 'forbid'
+missing_docs = "warn"
 [lints.clippy]
 all = { level = "warn", priority = -2 }
 pedantic = "warn"
@@ -465,6 +475,8 @@ sea-schema = { features = [
         valid.replace("2024", "2021"),
         valid.replace("[package]", "[package]\nrust-version = '1.85'"),
         valid.replace("'forbid'", "'deny'"),
+        valid.replace("missing_docs = \"warn\"", ""),
+        valid.replace("missing_docs = \"warn\"", "missing_docs = \"allow\""),
         valid.replace("pedantic = \"warn\"", "pedantic = \"deny\""),
         valid.replace("[lints.clippy]", "[lints.clippy]\nunwrap_used = 'allow'"),
         valid.replace(
@@ -1716,6 +1728,7 @@ fn audit_configuration_has_no_advisory_suppressions() {
     for file in [PathBuf::from(".cargo/audit.toml")]
         .into_iter()
         .chain(files(".github/workflows", &["yml", "yaml"], true))
+        .chain(files(".forgejo/workflows", &["yml", "yaml"], true))
         .chain(files("scripts", &["sh", "toml", "yml", "yaml"], true))
     {
         assert!(!audit_suppression(&read(&file)), "{}", file.display());
@@ -2028,6 +2041,104 @@ fn in_repo_skill_is_valid_linked_and_uses_placeholder_data() {
         assert!(
             read(doc).contains(skill_rel),
             "{doc} must link to {skill_rel}"
+        );
+    }
+}
+
+fn is_sha_pinned_action(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    // Strip trailing inline YAML comment outside quotes, then optional surrounding quotes.
+    let unquoted = if let Some(rest) = trimmed.strip_prefix('\'') {
+        rest.split_once('\'').map_or(trimmed, |(inner, _)| inner)
+    } else if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split_once('"').map_or(trimmed, |(inner, _)| inner)
+    } else {
+        trimmed
+            .split_once(" #")
+            .map_or(trimmed, |(before, _)| before.trim())
+    };
+    let Some((action, reference)) = unquoted.split_once('@') else {
+        return false;
+    };
+    let action_valid = !action.is_empty()
+        && !action.starts_with('/')
+        && !action.ends_with('/')
+        && action.contains('/')
+        && action.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        });
+    action_valid
+        && reference.len() == 40
+        && reference
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn unpinned_workflow_uses(source: &str) -> Vec<String> {
+    source
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                return None;
+            }
+            let without_dash = trimmed.strip_prefix("- ").map_or(trimmed, str::trim_start);
+            let value = without_dash.strip_prefix("uses:")?.trim();
+            (!is_sha_pinned_action(value)).then(|| format!("line {}: {trimmed}", idx + 1))
+        })
+        .collect()
+}
+
+#[test]
+fn rbac_model_exists_and_all_workflow_uses_are_sha_pinned() {
+    assert!(
+        Path::new(ROOT)
+            .join("docs/contracts/RBAC_MODEL.md")
+            .is_file(),
+        "missing docs/contracts/RBAC_MODEL.md"
+    );
+    assert!(
+        read("docs/INDEX.md").contains("contracts/RBAC_MODEL.md"),
+        "docs/INDEX.md must reference contracts/RBAC_MODEL.md"
+    );
+
+    let workflows: Vec<PathBuf> = files(".github", &["yml", "yaml"], true)
+        .into_iter()
+        .chain(files(".forgejo", &["yml", "yaml"], true))
+        .collect();
+    assert!(!workflows.is_empty(), "expected workflow files");
+    for wf in workflows {
+        let violations = unpinned_workflow_uses(&read(&wf));
+        assert_eq!(
+            violations,
+            Vec::<String>::new(),
+            "unpinned `uses:` in {}: {violations:?}",
+            wf.display()
+        );
+    }
+
+    assert_eq!(
+        unpinned_workflow_uses(
+            "# uses: actions/checkout@main\n- uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n  uses: 'owner/repo/sub@0123456789abcdef0123456789abcdef01234567' # ok\n"
+        ),
+        Vec::<String>::new()
+    );
+    for invalid in [
+        "uses: actions/checkout@main",
+        "- uses: actions/checkout@v4",
+        "uses: actions/checkout@11d5960a326750d5838078e36cf38b85af67726",
+        "uses: actions/checkout@11D5960A326750D5838078E36CF38B85AF677262",
+        "uses: ./local-action",
+        "uses: docker://alpine:3.20",
+    ] {
+        assert_eq!(
+            unpinned_workflow_uses(invalid).len(),
+            1,
+            "expected rejection for `{invalid}`"
         );
     }
 }
