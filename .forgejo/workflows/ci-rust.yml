@@ -1,10 +1,10 @@
-name: Forgejo Release Package
+name: CI Rust
 
 on:
   push:
-    branches:
-      - master
-  workflow_dispatch:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
 
 permissions:
   contents: read
@@ -14,41 +14,49 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  package:
+  rust:
     runs-on: e2e
     timeout-minutes: 45
     env:
       HEAD_SHA: ${{ github.sha }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - name: Regenerate lockfile and run security audit
+      - name: Fetch dependencies
         shell: bash
         run: |
           set -euo pipefail
-          command -v cargo-audit >/dev/null || cargo install --locked cargo-audit
-          rm -f Cargo.lock && cargo generate-lockfile --quiet
-          cargo audit --deny warnings
+          [ -f Cargo.lock ] || cargo generate-lockfile --quiet
+          cargo fetch
 
-      - name: Build release binary and checksums
+      - name: Clippy, tests, and single release build
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid HEAD_SHA: $HEAD_SHA" >&2; exit 1; }
-          cargo build --release --bin simply_white_list
-          rm -rf dist
-          mkdir -p dist
+          cargo clippy --all-targets --offline -- -D warnings
+
+          test_output="$(mktemp)"
+          trap 'rm -f -- "$test_output"' EXIT
+          cargo test --offline --all-targets | tee "$test_output"
+          if ! awk '
+              /^test result:/ {
+                  summaries++
+                  if ($0 !~ /; 0 failed; 0 ignored;/) bad = 1
+              }
+              END { exit (!summaries || bad) }
+          ' "$test_output"; then
+              echo "Expected every test suite to report zero failures and zero ignored tests." >&2
+              exit 1
+          fi
+
+          cargo build --release --offline --bins
           BIN_PATH="${CARGO_TARGET_DIR:-target}/release/simply_white_list"
           test -x "$BIN_PATH"
-          cp "$BIN_PATH" dist/simply_white_list
-          chmod 0755 dist/simply_white_list
-          (cd dist && sha256sum simply_white_list > SHA256SUMS)
-          printf '%s\n' "$HEAD_SHA" > dist/commit.txt
 
-      - name: Publish latest generic package to Forgejo
+      - name: Publish validated CI binary for Layer 2 (E2E)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
         shell: bash
         env:
           TOKEN: ${{ secrets.REGISTRY_TOKEN }}
@@ -83,35 +91,53 @@ jobs:
           esac
           [[ "$BASE_URL" =~ ^https://[][A-Za-z0-9._:-]+$ ]] || { echo "Invalid REGISTRY_HOST/server_url" >&2; exit 1; }
 
-          PKG_BASE="${BASE_URL}/api/packages/${OWNER}/generic/${REPO}/latest"
-          PKG_API="${BASE_URL}/api/v1/packages/${OWNER}/generic/${REPO}"
+          PKG_NAME="${REPO}-ci"
+          PKG_BASE="${BASE_URL}/api/packages/${OWNER}/generic/${PKG_NAME}/latest"
+          PKG_API="${BASE_URL}/api/v1/packages/${OWNER}/generic/${PKG_NAME}"
 
           umask 077
           AUTH_HEADER_FILE="$(mktemp)"
           RESP_FILE="$(mktemp)"
-          trap 'rm -f -- "$AUTH_HEADER_FILE" "$RESP_FILE"' EXIT
+          TMP_COMMIT="$(mktemp)"
+          TMP_SUMS="$(mktemp)"
+          trap 'rm -f -- "$AUTH_HEADER_FILE" "$RESP_FILE" "$TMP_COMMIT" "$TMP_SUMS"' EXIT
           chmod 0600 "$AUTH_HEADER_FILE"
           printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$AUTH_HEADER_FILE"
 
-          curl_common=(--proto '=https' --tlsv1.2 --globoff --connect-timeout 10 --retry 3 --retry-delay 2 --retry-connrefused --config "$AUTH_HEADER_FILE")
+          curl_common=(--proto '=https' --proto-redir '=https' --tlsv1.2 --globoff --connect-timeout 10 --retry 3 --retry-delay 2 --retry-connrefused --config "$AUTH_HEADER_FILE")
 
           DEL_CODE="$(curl -sS --max-time 30 "${curl_common[@]}" -o "$RESP_FILE" -w '%{http_code}' \
             -X DELETE "${PKG_API}/latest")"
           if [[ "$DEL_CODE" != "204" && "$DEL_CODE" != "200" && "$DEL_CODE" != "404" ]]; then
-            echo "Failed to delete previous latest package (HTTP ${DEL_CODE}): $(head -c 512 "$RESP_FILE")" >&2
+            echo "Failed to delete previous latest CI package (HTTP ${DEL_CODE}): $(head -c 512 "$RESP_FILE")" >&2
             exit 1
           fi
 
+          BIN_DIR="${CARGO_TARGET_DIR:-target}/release"
+          (cd "$BIN_DIR" && sha256sum simply_white_list > "$TMP_SUMS")
+          printf '%s\n' "$HEAD_SHA" > "$TMP_COMMIT"
+
           curl -fsS --max-time 120 "${curl_common[@]}" -X PUT \
-            --upload-file dist/simply_white_list "${PKG_BASE}/simply_white_list"
+            --upload-file "${BIN_DIR}/simply_white_list" "${PKG_BASE}/simply_white_list"
           curl -fsS --max-time 30 "${curl_common[@]}" -X PUT \
-            --upload-file dist/SHA256SUMS "${PKG_BASE}/SHA256SUMS"
+            --upload-file "$TMP_SUMS" "${PKG_BASE}/SHA256SUMS"
           curl -fsS --max-time 30 "${curl_common[@]}" -X PUT \
-            --upload-file dist/commit.txt "${PKG_BASE}/commit.txt"
+            --upload-file "$TMP_COMMIT" "${PKG_BASE}/commit.txt"
 
           LINK_CODE="$(curl -sS --max-time 30 "${curl_common[@]}" -o "$RESP_FILE" -w '%{http_code}' \
             -X POST "${PKG_API}/-/link/${REPO}")"
           if [[ "$LINK_CODE" != "201" && "$LINK_CODE" != "200" && "$LINK_CODE" != "204" && "$LINK_CODE" != "409" ]]; then
-            echo "Failed to link package to repository (HTTP ${LINK_CODE}): $(head -c 512 "$RESP_FILE")" >&2
+            echo "Failed to link CI package to repository (HTTP ${LINK_CODE}): $(head -c 512 "$RESP_FILE")" >&2
             exit 1
           fi
+
+      - name: Dispatch Layer 2 (CI E2E) if all peer checks passed
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          API_TOKEN: ${{ github.token }}
+          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          DISPATCH_REF: master
+          WAIT_CONTEXTS: "CI Web / web (push),CI Fmt / fmt (push),CI Audit / audit (push)"
+          DISPATCH_WORKFLOWS: "ci-e2e.yml"
+          DISPATCH_TARGET_RUN_TITLES: "CI E2E"
+        run: node scripts/ci-dispatch.mjs
