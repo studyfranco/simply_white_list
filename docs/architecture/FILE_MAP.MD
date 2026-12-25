@@ -37,5 +37,6 @@
 - `docs/INDEX.md` — Role-based documentation index.
 - `docs/specs/GOALS.md` — Project scope, Vault interaction, and Docker network boundaries.
 - `docs/specs/FEATURES.md` — STDD v1.3.0 executable `REQ-001`..`REQ-015` + Gherkin specification.
+- `docs/contracts/RBAC_MODEL.md` — `MasterPin` invariants, role authorization matrix, `vault_group_permissions` precedence, and `banlist` prohibition.
 - `docs/contracts/UI_CONTRACT.md` — Breeze Dark WebUI selector & viewport contract.
 - `vendor/sea-orm/` — SeaORM source and local patch for the lockfile and SQLite timestamp compatibility. See `PATCH.md` in that directory.

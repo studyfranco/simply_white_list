@@ -1291,7 +1291,7 @@ input[type='checkbox']:checked::after {
 }
 
 #secret-reveal-modal .modal-card {
-    max-width: clamp(580px, 48vw, 860px);
+    max-width: min(clamp(580px, 48vw, 860px), calc(100vw - 2rem));
 }
 
 .modal-card h2,
@@ -1333,7 +1333,7 @@ input[type='checkbox']:checked::after {
 /* A modal that holds a form (the reassignment dialog) scrolls inside the card on a short window
    rather than overflowing the viewport. */
 .modal-card-form {
-    max-width: clamp(720px, 56vw, 960px);
+    max-width: min(clamp(720px, 56vw, 960px), calc(100vw - 2rem));
     max-height: calc(100vh - 3rem);
     overflow-y: auto;
 }
@@ -1388,11 +1388,12 @@ input[type='checkbox']:checked::after {
 
 /* ─── Responsive ─────────────────────────────────────────── */
 
-@media (min-width: 768px) {
+@media (min-width: 720px) {
     #create-key-modal .modal-card-form,
     #create-link-modal .modal-card-form,
-    #link-details-modal .modal-card-form {
-        max-width: clamp(720px, 56vw, 960px);
+    #link-details-modal .modal-card-form,
+    #delete-key-modal .modal-card-form {
+        max-width: min(clamp(720px, 56vw, 960px), calc(100vw - 2rem));
     }
 }
 

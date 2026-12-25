@@ -11,6 +11,7 @@ Maps `REQ-014` and `REQ-015` to exact DOM `#id` / `[data-*]` selectors across th
   - `.container` spans `max-width: min(2400px, 96vw)` with fluid side padding (`--container-padding-x`) and `#top-bar` sticky header + tab navigation.
   - `@keyframes fadeIn` and `.container` transitions are **opacity-only** (no `transform` animations on containers or modals).
   - `.login-card` and `.modal-card` use `#383e45` backgrounds and `#565b63` borders.
+  - Responsive modal widths clamp cleanly within small viewports via `calc(100vw - 2rem)` on `.modal-card-form` and `#secret-reveal-modal .modal-card`, with desktop sizing at `@media (min-width: 720px)` covering `#create-key-modal .modal-card-form`, `#create-link-modal .modal-card-form`, `#link-details-modal .modal-card-form`, and `#delete-key-modal .modal-card-form`.
   - Single-line revealed secrets (`#minted-api-key-val`, `#minted-signing-secret-val`) truncate cleanly with ellipsis and copy controls (`#copy-minted-key-btn`, `#copy-minted-secret-btn`).
 
 ---
@@ -39,7 +40,7 @@ Maps `REQ-014` and `REQ-015` to exact DOM `#id` / `[data-*]` selectors across th
   - Reassign Delete Modal (`#delete-key-modal`, `#delete-key-form`): `#close-delete-key-btn`, `#delete-key-warning`, `#delete-key-links-list`, `#reassign-owner-select`, `#delete-key-error`, `#cancel-delete-key-btn`.
   - Secret Reveal Modal (`#secret-reveal-modal`): `#secret-reveal-title`, `#minted-key-box`, `#minted-api-key-val`, `#copy-minted-key-btn`, `#minted-signing-secret-val`, `#copy-minted-secret-btn`, `#secret-reveal-dismiss-btn`.
 - **Audit Logs (`#tab-audit`) & System Settings (`#tab-settings`)**:
-  - Filters: `#audit-search-filter`, `#audit-action-filter` (`#audit-action-options`), `#audit-ip-filter`, `#audit-key-filter`, `#audit-since-filter`, `#audit-until-filter`, `#audit-search-btn`, `#audit-clear-btn`.
+  - Filters: `#audit-search-filter`, `#audit-action-filter` (`#audit-action-options`, including `MAINTENANCE_CLEANUP`), `#audit-ip-filter`, `#audit-key-filter`, `#audit-since-filter`, `#audit-until-filter`, `#audit-search-btn`, `#audit-clear-btn`.
   - Table (6 columns: Timestamp, API Key, Client IP, Action, Target, Details): `#audit-table-body`, `#audit-prev-btn`, `#audit-page-info`, `#audit-next-btn`, `#audit-error`.
   - Settings grid: `#settings-kv-grid`.
 
