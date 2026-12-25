@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: common
+    runs-on: e2e
     timeout-minutes: 45
     env:
       HEAD_SHA: ${{ github.sha }}
@@ -24,12 +24,6 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Install cargo-audit
-        run: command -v cargo-audit >/dev/null || cargo install --locked cargo-audit
 
       - name: Regenerate lockfile and run security audit
         shell: bash
