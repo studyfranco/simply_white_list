@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    CACHE_CONTROL, CONTENT_TYPE, VARY,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, VARY,
 };
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -25,6 +25,7 @@ use crate::api::audit::{AuditActor, create_audit_log};
 use crate::api::guards::sanitize_single_line;
 use crate::api::links::compute_link_status;
 use crate::cleanup::{compute_whitelist_expiry, sync_grant_expiration_with_conn};
+use crate::config::extract_http_origin;
 use crate::crypto::sha256_hex;
 use crate::entities::{api_key, link_usage, vault_group_permission, whitelist_link};
 use crate::error::{
@@ -124,12 +125,29 @@ pub async fn serve_link_page(
         AppError::Internal("Public landing page asset missing".to_owned())
     })?;
 
+    let csp = build_link_csp(
+        state.config.ipv4_probe_url.as_deref(),
+        state.config.ipv6_probe_url.as_deref(),
+    );
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/html; charset=utf-8")
         .header(CACHE_CONTROL, "no-store")
+        .header(CONTENT_SECURITY_POLICY, csp)
         .body(Body::from(html))
         .map_err(|err| AppError::Internal(format!("Failed to build HTML response: {err}")))
+}
+
+fn build_link_csp(ipv4_probe_url: Option<&str>, ipv6_probe_url: Option<&str>) -> String {
+    let mut extra_origins = Vec::new();
+    for raw in [ipv4_probe_url, ipv6_probe_url].into_iter().flatten() {
+        if let Ok(origin) = extract_http_origin(raw)
+            && !extra_origins.contains(&origin)
+        {
+            extra_origins.push(origin);
+        }
+    }
+    crate::build_csp_with_connect_src(&extra_origins)
 }
 
 /// Handles CORS preflight for `GET /public/probe`.
@@ -773,4 +791,31 @@ fn attach_probe_cors(resp: &mut Response, allowed_origin: Option<&str>) {
         headers.insert(VARY, HeaderValue::from_static("Origin"));
     }
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_csp_includes_deduplicated_probe_origins() {
+        assert_eq!(
+            build_link_csp(None, None),
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        );
+        assert_eq!(
+            build_link_csp(
+                Some("https://probe4.example.com:8443/public/probe?foo=1"),
+                Some("http://[2001:db8::1]:3004/public/probe"),
+            ),
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://probe4.example.com:8443 http://[2001:db8::1]:3004; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        );
+        assert_eq!(
+            build_link_csp(
+                Some("https://PROBE.example.com/public/probe"),
+                Some("https://probe.example.com:443/other"),
+            ),
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://probe.example.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        );
+    }
 }

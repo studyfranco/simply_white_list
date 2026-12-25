@@ -3,12 +3,24 @@ services:
     build: .
     container_name: simply-white-list
     restart: unless-stopped
+    user: "1129:1129"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "3004:3004"
     volumes:
+      # Ensure ./data is owned by UID/GID 1129:1129 so SQLite can write DB/WAL/SHM files.
       - ./data:/app/data
+    networks:
+      - isolate
+      - ext
     environment:
-      HOST: "0.0.0.0"
+      BIND_HOST: "${BIND_HOST:-0.0.0.0}"
       PORT: "3004"
       DATABASE_URL: "sqlite:///app/data/simply_white_list.db?mode=rwc"
       STATIC_DIR: "/app/static"
@@ -27,7 +39,7 @@ services:
       # Optional dual-stack IPv4 + IPv6 detection endpoints (leave unset to use direct request IP)
       IPV4_PROBE_URL: "${IPV4_PROBE_URL:-}"
       IPV6_PROBE_URL: "${IPV6_PROBE_URL:-}"
-      PROBE_ALLOWED_ORIGIN: "${PROBE_ALLOWED_ORIGIN:-*}"
+      PROBE_ALLOWED_ORIGIN: "${PROBE_ALLOWED_ORIGIN:-}"
       PROBE_TOKEN_TTL_SECONDS: "${PROBE_TOKEN_TTL_SECONDS:-120}"
       PROBE_SIGNING_SECRET: "${PROBE_SIGNING_SECRET:-}"
 
@@ -54,4 +66,9 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      start_period: 30s
+
+networks:
+  isolate:
+    internal: true
+  ext: {}

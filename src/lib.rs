@@ -25,8 +25,13 @@ pub mod vault_client;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::middleware as axum_mw;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::HeaderValue;
+use axum::http::header::{
+    CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use axum::middleware::{self as axum_mw, Next};
+use axum::response::Response;
 use axum::routing::{delete, get, options, patch, post};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tower_http::services::{ServeDir, ServeFile};
@@ -178,6 +183,43 @@ pub fn create_app(state: AppState) -> Router {
         .route_service("/", index_file)
         .nest_service("/static", static_service)
         .layer(DefaultBodyLimit::max(state.config.max_body_bytes))
+        .layer(axum_mw::from_fn(security_headers_middleware))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Default Content-Security-Policy applied to all responses unless a route (such as `/l/{token}`)
+/// sets a route-specific policy (e.g. extending `connect-src` with configured dual-stack probe
+/// origins).
+pub const GLOBAL_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+/// Builds a Content-Security-Policy matching [`GLOBAL_CSP`] while allowing the provided
+/// `connect-src` origins (in addition to `'self'`).
+#[must_use]
+pub fn build_csp_with_connect_src(extra_origins: &[String]) -> String {
+    if extra_origins.is_empty() {
+        return GLOBAL_CSP.to_owned();
+    }
+    GLOBAL_CSP.replace(
+        "connect-src 'self';",
+        &format!("connect-src 'self' {};", extra_origins.join(" ")),
+    )
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| HeaderValue::from_static(GLOBAL_CSP));
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    resp
 }

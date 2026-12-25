@@ -14,6 +14,7 @@ use crate::dns_cache::{DnsCache, hostname_rejection};
 
 const DEFAULT_BOOT_GRACE_PERIOD: Duration = Duration::from_secs(5);
 const MASTER_HEX_LEN: usize = 64;
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 
 /// Default retention period (days) for `audit_logs` before scheduled purge (`0` = keep forever).
 pub const DEFAULT_AUDIT_LOG_RETENTION_DAYS: i64 = 365;
@@ -26,11 +27,18 @@ pub const DEFAULT_API_RATE_LIMIT_PER_MINUTE: u32 = 300;
 
 /// Reads a configuration secret using Docker/container precedence:
 ///
-/// 1. `<VAR>_FILE` path contents (trimmed, ignored if empty),
-/// 2. `/run/secrets/<var_lowercase>` contents (trimmed, ignored if empty),
+/// 1. `<VAR>_FILE` path contents (trimmed). If `<VAR>_FILE` is explicitly set and non-empty, this
+///    function **fails closed** (`Err`) when the referenced file is missing, unreadable, exceeds
+///    64 KiB, or is empty after trimming — it never falls back to `/run/secrets` or `<VAR>`.
+/// 2. `/run/secrets/<var_lowercase>` contents (trimmed). Absence (`NotFound`) falls through to
+///    `<VAR>`, while unreadable, oversized, or empty mounted secret files **fail closed** (`Err`).
 /// 3. `<VAR>` environment variable (trimmed, ignored if empty).
-#[must_use]
-pub fn get_secret_or_env(var_name: &str) -> Option<String> {
+///
+/// # Errors
+///
+/// Returns an error if `<VAR>_FILE` cannot be read/is empty/oversized, or if an existing
+/// `/run/secrets/<var_lowercase>` file cannot be read/is empty/oversized.
+pub fn get_secret_or_env(var_name: &str) -> Result<Option<String>, String> {
     read_secret_or_env_with(
         var_name,
         &|name| env::var(name).ok(),
@@ -38,7 +46,39 @@ pub fn get_secret_or_env(var_name: &str) -> Option<String> {
     )
 }
 
-fn read_secret_or_env_with<F>(var_name: &str, get_env: &F, secrets_dir: &Path) -> Option<String>
+fn read_bounded_secret_file(
+    label: &str,
+    path: &Path,
+) -> Result<Result<String, std::io::ErrorKind>, String> {
+    use std::io::Read;
+
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) => return Ok(Err(err.kind())),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("{label} secret file could not be read ({})", err.kind()))?;
+    if buf.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(format!(
+            "{label} secret file exceeds maximum size ({MAX_SECRET_FILE_BYTES} bytes)"
+        ));
+    }
+    let content =
+        String::from_utf8(buf).map_err(|_| format!("{label} secret file is not valid UTF-8"))?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} secret file is empty"));
+    }
+    Ok(Ok(trimmed.to_owned()))
+}
+
+fn read_secret_or_env_with<F>(
+    var_name: &str,
+    get_env: &F,
+    secrets_dir: &Path,
+) -> Result<Option<String>, String>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -46,36 +86,30 @@ where
     if let Some(raw_path) = get_env(&file_var) {
         let trimmed_path = raw_path.trim();
         if !trimmed_path.is_empty() {
-            match std::fs::read_to_string(trimmed_path) {
-                Ok(content) => {
-                    let trimmed = content.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_owned());
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        env_var = %file_var,
-                        path = trimmed_path,
-                        error = %err,
-                        "Failed reading secret file referenced by _FILE variable"
-                    );
-                }
-            }
+            return match read_bounded_secret_file(&file_var, Path::new(trimmed_path))? {
+                Ok(secret) => Ok(Some(secret)),
+                Err(kind) => Err(format!(
+                    "{file_var} references unreadable secret file ({kind})"
+                )),
+            };
         }
     }
 
     let default_secret_path = secrets_dir.join(var_name.to_ascii_lowercase());
-    if let Ok(content) = std::fs::read_to_string(&default_secret_path) {
-        let trimmed = content.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
+    let default_label = format!("/run/secrets/{}", var_name.to_ascii_lowercase());
+    match read_bounded_secret_file(&default_label, &default_secret_path)? {
+        Ok(secret) => return Ok(Some(secret)),
+        Err(std::io::ErrorKind::NotFound) => {}
+        Err(kind) => {
+            return Err(format!(
+                "{default_label} exists or is mounted but could not be read ({kind})"
+            ));
         }
     }
 
-    get_env(var_name)
+    Ok(get_env(var_name)
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty()))
 }
 
 /// One validated `TRUSTED_PROXIES` matcher entry.
@@ -364,7 +398,7 @@ impl Config {
             .or_else(|| env_non_empty("HOST"))
             .unwrap_or_else(|| "0.0.0.0".to_owned());
         let port = parse_u16_env("PORT", 3004)?;
-        let database_url = get_secret_or_env("DATABASE_URL")
+        let database_url = get_secret_or_env("DATABASE_URL")?
             .unwrap_or_else(|| "sqlite://simply_white_list.db?mode=rwc".to_owned());
 
         let mib = parse_i64_env("MAX_BODY_SIZE_MIB", 1)?.clamp(1, 16);
@@ -373,8 +407,10 @@ impl Config {
             * 1024
             * 1024;
 
-        let encryption_key_raw = get_secret_or_env("WHITELIST_ENCRYPTION_KEY")
-            .or_else(|| get_secret_or_env("SIGNING_SECRET_KEY"));
+        let encryption_key_raw = match get_secret_or_env("WHITELIST_ENCRYPTION_KEY")? {
+            Some(val) => Some(val),
+            None => get_secret_or_env("SIGNING_SECRET_KEY")?,
+        };
 
         let vault = parse_vault_config()?;
         let probe = parse_probe_config()?;
@@ -389,11 +425,11 @@ impl Config {
             None => None,
         };
 
-        let initial_master_key = get_secret_or_env("INITIAL_MASTER_KEY");
+        let initial_master_key = get_secret_or_env("INITIAL_MASTER_KEY")?;
         if let Some(ref key) = initial_master_key {
             validate_hex_256("INITIAL_MASTER_KEY", key)?;
         }
-        let initial_master_signing_secret = get_secret_or_env("INITIAL_MASTER_SIGNING_SECRET");
+        let initial_master_signing_secret = get_secret_or_env("INITIAL_MASTER_SIGNING_SECRET")?;
         if let Some(ref secret) = initial_master_signing_secret {
             validate_hex_256("INITIAL_MASTER_SIGNING_SECRET", secret)?;
         }
@@ -502,8 +538,8 @@ fn parse_vault_config() -> Result<VaultConfig, String> {
         .map(|u| validate_http_url("VAULT_BASE_URL", &u))
         .transpose()?
         .map(|u| u.trim_end_matches('/').to_owned());
-    let api_key = get_secret_or_env("VAULT_API_KEY");
-    let signing_secret = get_secret_or_env("VAULT_SIGNING_SECRET");
+    let api_key = get_secret_or_env("VAULT_API_KEY")?;
+    let signing_secret = get_secret_or_env("VAULT_SIGNING_SECRET")?;
     let timeout_secs = u64::try_from(parse_i64_env("VAULT_TIMEOUT_SECONDS", 10)?.clamp(1, 60))
         .map_err(|_| "Invalid VAULT_TIMEOUT_SECONDS".to_owned())?;
     let delete_hard = parse_bool_env("VAULT_DELETE_HARD", false)?;
@@ -536,7 +572,7 @@ fn parse_probe_config() -> Result<ProbeConfig, String> {
     let token_ttl_secs =
         u64::try_from(parse_i64_env("PROBE_TOKEN_TTL_SECONDS", 120)?.clamp(15, 900))
             .map_err(|_| "Invalid PROBE_TOKEN_TTL_SECONDS".to_owned())?;
-    let signing_secret = get_secret_or_env("PROBE_SIGNING_SECRET");
+    let signing_secret = get_secret_or_env("PROBE_SIGNING_SECRET")?;
     Ok(ProbeConfig {
         ipv4_url,
         ipv6_url,
@@ -546,26 +582,116 @@ fn parse_probe_config() -> Result<ProbeConfig, String> {
     })
 }
 
+/// Extracts the canonical `scheme://host[:port]` origin from an `http://` or `https://` URL
+/// using strict authority validation (IPv6 `[...]`, IPv4, or DNS host; optional port `1..=65535`;
+/// default ports `80`/`443` omitted; rejects userinfo `@`, `\`, whitespace, control chars, and `*`).
+///
+/// # Errors
+///
+/// Returns a descriptive validation error if `raw` does not begin with `http://` or `https://` or
+/// contains a malformed authority or forbidden characters.
+pub fn extract_http_origin(raw: &str) -> Result<String, String> {
+    let (origin, _) = parse_http_url_parts("URL", raw)?;
+    Ok(origin)
+}
+
 fn validate_origin(name: &str, raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| {
-            format!("{name} must be an explicit http:// or https:// origin (got '{raw}')")
-        })?;
-    if rest.is_empty()
-        || rest.contains('/')
-        || rest.contains('?')
-        || rest.contains('#')
-        || rest.contains('*')
-        || rest.chars().any(char::is_whitespace)
-    {
+    let (origin, rest) = parse_http_url_parts(name, raw)?;
+    if !matches!(rest, "" | "/") {
         return Err(format!(
-            "{name} must contain only scheme://host[:port] without paths or wildcards (got '{raw}')"
+            "{name} must contain only scheme://host[:port] without paths, queries, or fragments (got '{raw}')"
         ));
     }
-    Ok(trimmed.to_owned())
+    Ok(origin)
+}
+
+fn parse_http_url_parts<'a>(name: &str, raw: &'a str) -> Result<(String, &'a str), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{name} must not be empty"));
+    }
+    if trimmed.contains('\\') || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "{name} must not contain whitespace, control characters, or backslashes"
+        ));
+    }
+    let (scheme, after_scheme, default_port) = if let Some(rest) = trimmed.strip_prefix("https://")
+    {
+        ("https", rest, 443_u16)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("http", rest, 80_u16)
+    } else {
+        return Err(format!("{name} must start with http:// or https://"));
+    };
+
+    let split_idx = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let (authority, rest) = after_scheme.split_at(split_idx);
+    let canonical_authority = validate_authority(name, authority, default_port)?;
+    Ok((format!("{scheme}://{canonical_authority}"), rest))
+}
+
+fn validate_authority(name: &str, authority: &str, default_port: u16) -> Result<String, String> {
+    if authority.is_empty() {
+        return Err(format!("{name} is missing a host"));
+    }
+    if authority.contains('@') || authority.contains('*') {
+        return Err(format!(
+            "{name} authority must not contain userinfo '@' or wildcards '*'"
+        ));
+    }
+
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_raw, tail)) = after_open.split_once(']') else {
+            return Err(format!("{name} has an unclosed IPv6 literal"));
+        };
+        let ipv6 = ipv6_raw
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| format!("{name} has an invalid IPv6 literal"))?;
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port_raw) = tail.strip_prefix(':') {
+            Some(parse_strict_port(name, port_raw)?)
+        } else {
+            return Err(format!(
+                "{name} has unexpected characters after IPv6 literal"
+            ));
+        };
+        (format!("[{ipv6}]"), port)
+    } else {
+        if authority.contains(['[', ']']) {
+            return Err(format!("{name} has malformed IPv6 brackets"));
+        }
+        let (host_raw, port) = match authority.split_once(':') {
+            Some((h, port_raw)) => {
+                if port_raw.contains(':') {
+                    return Err(format!("{name} must bracket IPv6 literals as [addr]"));
+                }
+                (h, Some(parse_strict_port(name, port_raw)?))
+            }
+            None => (authority, None),
+        };
+        if host_raw.parse::<std::net::Ipv4Addr>().is_err()
+            && let Some(reason) = hostname_rejection(host_raw)
+        {
+            return Err(format!("{name} has an invalid host ({reason})"));
+        }
+        (host_raw.to_ascii_lowercase(), port)
+    };
+
+    match port {
+        Some(p) if p != default_port => Ok(format!("{host}:{p}")),
+        _ => Ok(host),
+    }
+}
+
+fn parse_strict_port(name: &str, raw: &str) -> Result<u16, String> {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{name} has an invalid port"));
+    }
+    raw.parse::<u16>()
+        .map_err(|_| format!("{name} port must be in 1..=65535"))
 }
 
 fn parse_policy_config() -> Result<PolicyConfig, String> {
@@ -706,10 +832,9 @@ fn parse_bool_env(name: &str, default: bool) -> Result<bool, String> {
 }
 
 fn validate_http_url(name: &str, raw: &str) -> Result<String, String> {
-    if !raw.starts_with("http://") && !raw.starts_with("https://") {
-        return Err(format!("{name} must start with http:// or https://"));
-    }
-    Ok(raw.to_owned())
+    let trimmed = raw.trim();
+    let _ = parse_http_url_parts(name, trimmed)?;
+    Ok(trimmed.to_owned())
 }
 
 #[cfg(test)]
@@ -746,6 +871,7 @@ mod tests {
                 &|k: &str| env_map.get(k).cloned(),
                 dir.path()
             )
+            .expect("ok")
             .as_deref(),
             Some("from_explicit_file")
         );
@@ -757,6 +883,7 @@ mod tests {
                 &|k: &str| env_map.get(k).cloned(),
                 dir.path()
             )
+            .expect("ok")
             .as_deref(),
             Some("from_run_secrets")
         );
@@ -768,8 +895,142 @@ mod tests {
                 &|k: &str| env_map.get(k).cloned(),
                 dir.path()
             )
+            .expect("ok")
             .as_deref(),
             Some("from_env")
+        );
+    }
+
+    #[test]
+    fn explicit_file_secret_fails_closed_without_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let default_secret = dir.path().join("vault_api_key");
+        std::fs::write(&default_secret, "from_run_secrets\n").expect("write");
+
+        let empty_file = dir.path().join("empty_secret");
+        std::fs::write(&empty_file, "   \n\t  ").expect("write");
+
+        let missing_file = dir.path().join("does_not_exist");
+
+        let mut env_map = HashMap::new();
+        env_map.insert("VAULT_API_KEY".to_owned(), "from_env".to_owned());
+
+        // Missing file -> Err (no fallback to /run/secrets or env)
+        env_map.insert(
+            "VAULT_API_KEY_FILE".to_owned(),
+            missing_file.display().to_string(),
+        );
+        assert!(
+            read_secret_or_env_with(
+                "VAULT_API_KEY",
+                &|k: &str| env_map.get(k).cloned(),
+                dir.path()
+            )
+            .is_err()
+        );
+
+        // Empty/whitespace-only file -> Err (no fallback to /run/secrets or env)
+        env_map.insert(
+            "VAULT_API_KEY_FILE".to_owned(),
+            empty_file.display().to_string(),
+        );
+        assert!(
+            read_secret_or_env_with(
+                "VAULT_API_KEY",
+                &|k: &str| env_map.get(k).cloned(),
+                dir.path()
+            )
+            .is_err()
+        );
+
+        // Unreadable directory path -> Err
+        env_map.insert(
+            "VAULT_API_KEY_FILE".to_owned(),
+            dir.path().display().to_string(),
+        );
+        assert!(
+            read_secret_or_env_with(
+                "VAULT_API_KEY",
+                &|k: &str| env_map.get(k).cloned(),
+                dir.path()
+            )
+            .is_err()
+        );
+
+        // Empty/whitespace _FILE variable behaves as unset
+        env_map.insert("VAULT_API_KEY_FILE".to_owned(), "   ".to_owned());
+        assert_eq!(
+            read_secret_or_env_with(
+                "VAULT_API_KEY",
+                &|k: &str| env_map.get(k).cloned(),
+                dir.path()
+            )
+            .expect("ok")
+            .as_deref(),
+            Some("from_run_secrets")
+        );
+
+        // Oversized _FILE fails closed
+        let huge_file = dir.path().join("huge_secret");
+        std::fs::write(
+            &huge_file,
+            vec![b'a'; usize::try_from(MAX_SECRET_FILE_BYTES + 1).expect("fits")],
+        )
+        .expect("write");
+        env_map.insert(
+            "VAULT_API_KEY_FILE".to_owned(),
+            huge_file.display().to_string(),
+        );
+        assert!(
+            read_secret_or_env_with(
+                "VAULT_API_KEY",
+                &|k: &str| env_map.get(k).cloned(),
+                dir.path()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mounted_run_secrets_file_fails_closed_when_empty_or_unreadable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mounted = dir.path().join("vault_api_key");
+        let mut env_map = HashMap::new();
+        env_map.insert("VAULT_API_KEY".to_owned(), "from_env".to_owned());
+
+        // Absent /run/secrets/<var> falls through to env cleanly
+        assert_eq!(
+            read_secret_or_env_with(
+                "VAULT_API_KEY",
+                &|k: &str| env_map.get(k).cloned(),
+                dir.path()
+            )
+            .expect("ok")
+            .as_deref(),
+            Some("from_env")
+        );
+
+        // Empty mounted /run/secrets/<var> fails closed (no fallback to env)
+        std::fs::write(&mounted, "  \n ").expect("write");
+        assert!(
+            read_secret_or_env_with(
+                "VAULT_API_KEY",
+                &|k: &str| env_map.get(k).cloned(),
+                dir.path()
+            )
+            .is_err()
+        );
+
+        // Unreadable directory at /run/secrets/<var> fails closed (no fallback to env)
+        std::fs::remove_file(&mounted).expect("remove");
+        std::fs::create_dir(&mounted).expect("mkdir");
+        assert!(
+            read_secret_or_env_with(
+                "VAULT_API_KEY",
+                &|k: &str| env_map.get(k).cloned(),
+                dir.path()
+            )
+            .is_err()
         );
     }
 
@@ -798,8 +1059,73 @@ mod tests {
             validate_origin("PROBE_ALLOWED_ORIGIN", "https://wl.example.com/").expect("ok"),
             "https://wl.example.com"
         );
-        assert!(validate_origin("PROBE_ALLOWED_ORIGIN", "https://wl.example.com/path").is_err());
-        assert!(validate_origin("PROBE_ALLOWED_ORIGIN", "https://*.example.com").is_err());
-        assert!(validate_origin("PROBE_ALLOWED_ORIGIN", "wl.example.com").is_err());
+        assert_eq!(
+            validate_origin("PROBE_ALLOWED_ORIGIN", "https://wl.example.com:443").expect("ok"),
+            "https://wl.example.com"
+        );
+        assert_eq!(
+            validate_origin("PROBE_ALLOWED_ORIGIN", "http://[2001:db8::1]:8443").expect("ok"),
+            "http://[2001:db8::1]:8443"
+        );
+        assert_eq!(
+            validate_origin("PROBE_ALLOWED_ORIGIN", "http://198.51.100.10:80").expect("ok"),
+            "http://198.51.100.10"
+        );
+        assert_eq!(
+            extract_http_origin("https://PROBE6.Example.COM:8443/public/probe?x=1").expect("ok"),
+            "https://probe6.example.com:8443"
+        );
+        assert_eq!(
+            validate_http_url("VAULT_BASE_URL", "http://simply-ip-vault:3000/").expect("ok"),
+            "http://simply-ip-vault:3000/"
+        );
+        assert_eq!(
+            validate_http_url("IPV6_PROBE_URL", "http://[2001:db8::1]:3004/public/probe")
+                .expect("ok"),
+            "http://[2001:db8::1]:3004/public/probe"
+        );
+
+        for invalid_origin in [
+            "https://wl.example.com/path",
+            "https://wl.example.com//",
+            "https://wl.example.com?a=1",
+            "https://wl.example.com#frag",
+            "https://*.example.com",
+            "wl.example.com",
+        ] {
+            assert!(
+                validate_origin("PROBE_ALLOWED_ORIGIN", invalid_origin).is_err(),
+                "{invalid_origin}"
+            );
+        }
+
+        for invalid_url in [
+            "https://user:pass@wl.example.com",
+            "https://wl.example.com\\@evil.example",
+            "https://wl.example.com:0/probe",
+            "https://wl.example.com:0443/probe",
+            "https://wl.example.com:65536/probe",
+            "https://wl.example.com:abc/probe",
+            "https://wl.example.com:+443/probe",
+            "http://2001:db8::1:3004/probe",
+            "http://[2001:db8::1/probe",
+            "http://[not-ipv6]/probe",
+            "http://[2001:db8::1]extra/probe",
+            "http://198.51.100.999/probe",
+            "http://wl example.com/probe",
+            "http://wl.example.com/\nprobe",
+            "http://wl.example.com/\0probe",
+            "http:///probe",
+            "ftp://wl.example.com/probe",
+        ] {
+            assert!(
+                validate_http_url("TEST_URL", invalid_url).is_err(),
+                "{invalid_url}"
+            );
+            assert!(
+                validate_origin("TEST_ORIGIN", invalid_url).is_err(),
+                "{invalid_url}"
+            );
+        }
     }
 }

@@ -2283,3 +2283,97 @@ async fn ttl_overflow_returns_400_and_unreachable_vault_502_omits_url() {
     assert!(!sub_text.contains("127.0.0.1"), "{sub_text}");
     assert!(!sub_text.contains("http://"), "{sub_text}");
 }
+
+#[tokio::test]
+async fn security_headers_apply_globally_and_link_page_allows_probe_origins() {
+    let h = TestHarness::spawn(false).await;
+
+    for path in ["/health", "/", "/api/auth/me"] {
+        let resp = h
+            .http
+            .get(format!("{}{path}", h.base_url))
+            .send()
+            .await
+            .expect("send");
+        let headers = resp.headers();
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "{path}"
+        );
+        assert_eq!(
+            headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY"),
+            "{path}"
+        );
+        assert_eq!(
+            headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("no-referrer"),
+            "{path}"
+        );
+        assert_eq!(
+            headers
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some(simply_white_list::GLOBAL_CSP),
+            "{path}"
+        );
+    }
+
+    let mut probe_cfg = h.state.config.clone();
+    probe_cfg.ipv4_probe_url = Some("https://probe4.example.com:8443/public/probe".to_owned());
+    probe_cfg.ipv6_probe_url = Some("https://[2001:db8::42]/public/probe".to_owned());
+    let probe_state = simply_white_list::state::AppState::from_parts(
+        h.state.db.clone(),
+        probe_cfg,
+        h.state.cipher.clone(),
+        h.state.master_pin.clone(),
+        h.state.vault_client.clone(),
+    );
+    let probe_app = create_app(probe_state).into_make_service_with_connect_info::<SocketAddr>();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, probe_app).await;
+    });
+
+    let link_resp = h
+        .http
+        .get(format!("http://{addr}/l/valid_token_abc123"))
+        .send()
+        .await
+        .expect("link page");
+    assert_eq!(link_resp.status(), StatusCode::OK);
+    let csp = link_resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("csp header");
+    assert_eq!(
+        csp,
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://probe4.example.com:8443 https://[2001:db8::42]; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    );
+    assert_eq!(
+        link_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        link_resp
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        link_resp
+            .headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+}
