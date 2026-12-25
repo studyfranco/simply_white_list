@@ -221,20 +221,11 @@ impl VaultClient {
     ) -> Result<bool, AppError> {
         let creds = self.require_creds()?;
         let path = "/api/ips";
-        let payload = if let Some(gid) = group_id {
-            DeleteIpPayload {
-                target_address,
-                group_id: Some(gid),
-                group_name: None,
-                hard,
-            }
-        } else {
-            DeleteIpPayload {
-                target_address,
-                group_id: None,
-                group_name: Some(group_name),
-                hard,
-            }
+        let payload = DeleteIpPayload {
+            target_address,
+            group_id,
+            group_name: group_id.is_none().then_some(group_name),
+            hard,
         };
         let raw_body = serde_json::to_vec(&payload).map_err(|err| {
             AppError::Internal(format!("Failed to serialize Vault delete payload: {err}"))

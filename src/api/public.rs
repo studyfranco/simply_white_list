@@ -476,83 +476,63 @@ struct ResolvedSubmissionIps {
     challenge_id: Option<String>,
 }
 
+fn verify_optional_probe_proof(
+    state: &AppState,
+    link: &whitelist_link::Model,
+    raw_token: Option<&str>,
+    family: IpFamily,
+    label: &str,
+    last_policy_rejection: &mut Option<&'static str>,
+) -> Result<(Option<String>, Option<String>), AppError> {
+    let Some(tok) = raw_token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, None));
+    };
+    match verify_probe_token(
+        &state.probe_secret,
+        tok,
+        family,
+        link.id,
+        state.config.probe_token_ttl_secs,
+        link.allow_private_ips,
+    ) {
+        Ok(verified) => Ok((Some(verified.target), Some(verified.challenge_id))),
+        Err(ProbeTokenError::MalformedOrForged(msg)) => Err(AppError::BadRequest(format!(
+            "Invalid {label} probe proof: {msg}"
+        ))),
+        Err(ProbeTokenError::RejectedPolicy {
+            challenge_id,
+            reason,
+        }) => {
+            *last_policy_rejection = Some(reason.message());
+            Ok((None, Some(challenge_id)))
+        }
+    }
+}
+
 fn resolve_submission_ips(
     state: &AppState,
     link: &whitelist_link::Model,
     direct_ip: IpAddr,
     payload: &SubmitPublicLinkPayload,
 ) -> Result<ResolvedSubmissionIps, AppError> {
-    let mut v4_target: Option<String> = None;
-    let mut v6_target: Option<String> = None;
-    let mut v4_challenge: Option<String> = None;
-    let mut v6_challenge: Option<String> = None;
     let mut last_policy_rejection: Option<&'static str> = None;
 
-    if let Some(tok) = payload
-        .v4_proof_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match verify_probe_token(
-            &state.probe_secret,
-            tok,
-            IpFamily::V4,
-            link.id,
-            state.config.probe_token_ttl_secs,
-            link.allow_private_ips,
-        ) {
-            Ok(verified) => {
-                v4_target = Some(verified.target);
-                v4_challenge = Some(verified.challenge_id);
-            }
-            Err(ProbeTokenError::MalformedOrForged(msg)) => {
-                return Err(AppError::BadRequest(format!(
-                    "Invalid IPv4 probe proof: {msg}"
-                )));
-            }
-            Err(ProbeTokenError::RejectedPolicy {
-                challenge_id,
-                reason,
-            }) => {
-                v4_challenge = Some(challenge_id);
-                last_policy_rejection = Some(reason.message());
-            }
-        }
-    }
-
-    if let Some(tok) = payload
-        .v6_proof_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match verify_probe_token(
-            &state.probe_secret,
-            tok,
-            IpFamily::V6,
-            link.id,
-            state.config.probe_token_ttl_secs,
-            link.allow_private_ips,
-        ) {
-            Ok(verified) => {
-                v6_target = Some(verified.target);
-                v6_challenge = Some(verified.challenge_id);
-            }
-            Err(ProbeTokenError::MalformedOrForged(msg)) => {
-                return Err(AppError::BadRequest(format!(
-                    "Invalid IPv6 probe proof: {msg}"
-                )));
-            }
-            Err(ProbeTokenError::RejectedPolicy {
-                challenge_id,
-                reason,
-            }) => {
-                v6_challenge = Some(challenge_id);
-                last_policy_rejection = Some(reason.message());
-            }
-        }
-    }
+    let (mut v4_target, v4_challenge) = verify_optional_probe_proof(
+        state,
+        link,
+        payload.v4_proof_token.as_deref(),
+        IpFamily::V4,
+        "IPv4",
+        &mut last_policy_rejection,
+    )?;
+    let (mut v6_target, v6_challenge) = verify_optional_probe_proof(
+        state,
+        link,
+        payload.v6_proof_token.as_deref(),
+        IpFamily::V6,
+        "IPv6",
+        &mut last_policy_rejection,
+    )?;
 
     let bound_challenge = match (v4_challenge, v6_challenge) {
         (Some(c4), Some(c6)) if c4 != c6 => {

@@ -111,6 +111,28 @@ pub struct GroupPermissionView {
     pub created_at: OffsetDateTime,
 }
 
+impl From<vault_group_permission::Model> for GroupPermissionView {
+    fn from(perm: vault_group_permission::Model) -> Self {
+        Self {
+            id: perm.id,
+            api_key_id: perm.api_key_id,
+            vault_group_id: perm.vault_group_id,
+            vault_group_name: perm.vault_group_name,
+            created_at: perm.created_at,
+        }
+    }
+}
+
+async fn find_key_or_404<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    target_id: Uuid,
+) -> Result<api_key::Model, AppError> {
+    api_key::Entity::find_by_id(target_id)
+        .one(conn)
+        .await?
+        .ok_or_else(|| AppError::NotFound("API key not found".to_owned()))
+}
+
 /// Summary representation of an `api_keys` entry (secrets omitted).
 #[derive(Serialize)]
 pub struct ApiKeyView {
@@ -182,13 +204,7 @@ pub async fn list_keys(
         perms_by_key
             .entry(perm.api_key_id)
             .or_default()
-            .push(GroupPermissionView {
-                id: perm.id,
-                api_key_id: perm.api_key_id,
-                vault_group_id: perm.vault_group_id,
-                vault_group_name: perm.vault_group_name,
-                created_at: perm.created_at,
-            });
+            .push(GroupPermissionView::from(perm));
     }
 
     let grouped_counts = whitelist_link::Entity::find()
@@ -286,13 +302,7 @@ pub async fn create_key(
         .insert(&txn)
         .await?;
 
-        granted_views.push(GroupPermissionView {
-            id: perm.id,
-            api_key_id: perm.api_key_id,
-            vault_group_id: perm.vault_group_id,
-            vault_group_name: perm.vault_group_name,
-            created_at: perm.created_at,
-        });
+        granted_views.push(GroupPermissionView::from(perm));
     }
 
     let perm_names: Vec<&str> = granted_views
@@ -371,10 +381,7 @@ pub async fn update_key(
 ) -> Result<Json<ApiKeyView>, AppError> {
     require_master(&caller)?;
 
-    let target = api_key::Entity::find_by_id(target_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("API key not found".to_owned()))?;
+    let target = find_key_or_404(&state.db, target_id).await?;
 
     let mut active: api_key::ActiveModel = target.clone().into();
     let mut changes = Vec::new();
@@ -460,10 +467,7 @@ pub async fn rotate_key_token(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_master(&caller)?;
 
-    let target = api_key::Entity::find_by_id(target_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("API key not found".to_owned()))?;
+    let target = find_key_or_404(&state.db, target_id).await?;
 
     if target.is_master {
         return Err(AppError::Forbidden(
@@ -517,10 +521,7 @@ pub async fn rotate_signing_secret(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_master(&caller)?;
 
-    let target = api_key::Entity::find_by_id(target_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("API key not found".to_owned()))?;
+    let target = find_key_or_404(&state.db, target_id).await?;
 
     if target.is_master {
         return Err(AppError::Forbidden(
@@ -583,10 +584,7 @@ pub async fn delete_key(
 
     let txn = begin_immediate_tx(&state.db).await?;
 
-    let target = api_key::Entity::find_by_id(target_id)
-        .one(&txn)
-        .await?
-        .ok_or_else(|| AppError::NotFound("API key not found".to_owned()))?;
+    let target = find_key_or_404(&txn, target_id).await?;
 
     if target.is_master {
         return Err(AppError::Forbidden(
@@ -729,16 +727,7 @@ pub async fn list_key_groups(
         .await?;
 
     Ok(Json(
-        perms
-            .into_iter()
-            .map(|p| GroupPermissionView {
-                id: p.id,
-                api_key_id: p.api_key_id,
-                vault_group_id: p.vault_group_id,
-                vault_group_name: p.vault_group_name,
-                created_at: p.created_at,
-            })
-            .collect(),
+        perms.into_iter().map(GroupPermissionView::from).collect(),
     ))
 }
 
@@ -757,10 +746,7 @@ pub async fn grant_key_group(
 ) -> Result<impl IntoResponse, AppError> {
     require_master(&caller)?;
 
-    let target = api_key::Entity::find_by_id(target_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("API key not found".to_owned()))?;
+    let target = find_key_or_404(&state.db, target_id).await?;
 
     if target.is_master {
         return Err(AppError::BadRequest(
@@ -808,16 +794,7 @@ pub async fn grant_key_group(
     .await?;
     txn.commit().await?;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(GroupPermissionView {
-            id: perm.id,
-            api_key_id: perm.api_key_id,
-            vault_group_id: perm.vault_group_id,
-            vault_group_name: perm.vault_group_name,
-            created_at: perm.created_at,
-        }),
-    ))
+    Ok((StatusCode::CREATED, Json(GroupPermissionView::from(perm))))
 }
 
 /// Revokes a Vault group permission binding from `target_id` (Master-only).
@@ -833,10 +810,7 @@ pub async fn revoke_key_group(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_master(&caller)?;
 
-    let target = api_key::Entity::find_by_id(target_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("API key not found".to_owned()))?;
+    let target = find_key_or_404(&state.db, target_id).await?;
 
     let perm = vault_group_permission::Entity::find_by_id(permission_id)
         .one(&state.db)
@@ -888,16 +862,7 @@ async fn build_key_view(state: &AppState, k: api_key::Model) -> Result<ApiKeyVie
         parent_key_id: k.parent_key_id,
         bound_ips: k.bound_ips,
         owned_link_count,
-        allowed_groups: perms
-            .into_iter()
-            .map(|p| GroupPermissionView {
-                id: p.id,
-                api_key_id: p.api_key_id,
-                vault_group_id: p.vault_group_id,
-                vault_group_name: p.vault_group_name,
-                created_at: p.created_at,
-            })
-            .collect(),
+        allowed_groups: perms.into_iter().map(GroupPermissionView::from).collect(),
         created_at: k.created_at,
         updated_at: k.updated_at,
     })

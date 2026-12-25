@@ -39,26 +39,14 @@ fn parse_env_num<T: std::str::FromStr + std::fmt::Display + Copy>(var: &str, def
     default
 }
 
-fn parse_env_u64(var: &str, default: u64) -> u64 {
-    parse_env_num(var, default)
-}
-
-fn parse_env_i64(var: &str, default: i64) -> i64 {
-    parse_env_num(var, default)
-}
-
-fn parse_env_u32(var: &str, default: u32) -> u32 {
-    parse_env_num(var, default)
-}
-
 fn sqlite_busy_timeout() -> Duration {
     Duration::from_millis(
-        parse_env_u64("SQLITE_BUSY_TIMEOUT_MS", DEFAULT_SQLITE_BUSY_TIMEOUT_MS).max(100),
+        parse_env_num("SQLITE_BUSY_TIMEOUT_MS", DEFAULT_SQLITE_BUSY_TIMEOUT_MS).max(100),
     )
 }
 
 fn sqlite_mmap_size_bytes() -> i64 {
-    let v = parse_env_i64("SQLITE_MMAP_SIZE_BYTES", DEFAULT_SQLITE_MMAP_SIZE_BYTES);
+    let v = parse_env_num("SQLITE_MMAP_SIZE_BYTES", DEFAULT_SQLITE_MMAP_SIZE_BYTES);
     if v < 0 {
         DEFAULT_SQLITE_MMAP_SIZE_BYTES
     } else {
@@ -67,7 +55,7 @@ fn sqlite_mmap_size_bytes() -> i64 {
 }
 
 fn sqlite_cache_size_kib() -> i64 {
-    let v = parse_env_i64("SQLITE_CACHE_SIZE_KIB", DEFAULT_SQLITE_CACHE_SIZE_KIB);
+    let v = parse_env_num("SQLITE_CACHE_SIZE_KIB", DEFAULT_SQLITE_CACHE_SIZE_KIB);
     if v <= 0 {
         DEFAULT_SQLITE_CACHE_SIZE_KIB
     } else {
@@ -76,7 +64,7 @@ fn sqlite_cache_size_kib() -> i64 {
 }
 
 fn slow_query_threshold() -> Duration {
-    Duration::from_millis(parse_env_u64(
+    Duration::from_millis(parse_env_num(
         "DATABASE_SLOW_THRESHOLD_MS",
         DEFAULT_SLOW_THRESHOLD_MS,
     ))
@@ -84,7 +72,7 @@ fn slow_query_threshold() -> Duration {
 
 fn acquire_timeout() -> Duration {
     Duration::from_secs(
-        parse_env_u64(
+        parse_env_num(
             "DATABASE_ACQUIRE_TIMEOUT_SECONDS",
             DEFAULT_ACQUIRE_TIMEOUT_SECS,
         )
@@ -94,7 +82,7 @@ fn acquire_timeout() -> Duration {
 
 fn idle_timeout() -> Duration {
     Duration::from_secs(
-        parse_env_u64("DATABASE_IDLE_TIMEOUT_SECONDS", DEFAULT_IDLE_TIMEOUT_SECS).max(5),
+        parse_env_num("DATABASE_IDLE_TIMEOUT_SECONDS", DEFAULT_IDLE_TIMEOUT_SECS).max(5),
     )
 }
 
@@ -178,9 +166,9 @@ pub async fn run_migrations_isolated(database_url: &str) -> Result<(), DbErr> {
 pub async fn connect(database_url: &str) -> Result<DatabaseConnection, DbErr> {
     if !database_url.starts_with("sqlite:") {
         let max_conns =
-            parse_env_u32("DATABASE_MAX_CONNECTIONS", DEFAULT_POOL_MAX_CONNECTIONS).max(1);
+            parse_env_num("DATABASE_MAX_CONNECTIONS", DEFAULT_POOL_MAX_CONNECTIONS).max(1);
         let min_conns =
-            parse_env_u32("DATABASE_MIN_CONNECTIONS", DEFAULT_POOL_MIN_CONNECTIONS).min(max_conns);
+            parse_env_num("DATABASE_MIN_CONNECTIONS", DEFAULT_POOL_MIN_CONNECTIONS).min(max_conns);
         let mut opt = ConnectOptions::new(database_url.to_owned());
         opt.sqlx_logging(true)
             .sqlx_logging_level(log::LevelFilter::Debug)
@@ -197,12 +185,12 @@ pub async fn connect(database_url: &str) -> Result<DatabaseConnection, DbErr> {
     pool_options = if is_in_memory_sqlite(database_url) {
         pool_options.max_connections(SQLITE_MEMORY_MAX_CONNECTIONS)
     } else {
-        let max_conns = parse_env_u32(
+        let max_conns = parse_env_num(
             "DATABASE_MAX_CONNECTIONS",
             DEFAULT_SQLITE_FILE_MAX_CONNECTIONS,
         )
         .clamp(1, SQLITE_FILE_MAX_CONNECTIONS_CEILING);
-        let min_conns = parse_env_u32(
+        let min_conns = parse_env_num(
             "DATABASE_MIN_CONNECTIONS",
             DEFAULT_SQLITE_FILE_MIN_CONNECTIONS,
         )

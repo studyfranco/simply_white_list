@@ -397,11 +397,11 @@ impl Config {
         let host = env_non_empty("BIND_HOST")
             .or_else(|| env_non_empty("HOST"))
             .unwrap_or_else(|| "0.0.0.0".to_owned());
-        let port = parse_u16_env("PORT", 3004)?;
+        let port = parse_env::<u16>("PORT", 3004)?;
         let database_url = get_secret_or_env("DATABASE_URL")?
             .unwrap_or_else(|| "sqlite://simply_white_list.db?mode=rwc".to_owned());
 
-        let mib = parse_i64_env("MAX_BODY_SIZE_MIB", 1)?.clamp(1, 16);
+        let mib = parse_env::<i64>("MAX_BODY_SIZE_MIB", 1)?.clamp(1, 16);
         let max_body_bytes = usize::try_from(mib)
             .map_err(|_| "MAX_BODY_SIZE_MIB conversion overflow".to_owned())?
             * 1024
@@ -434,12 +434,12 @@ impl Config {
             validate_hex_256("INITIAL_MASTER_SIGNING_SECRET", secret)?;
         }
 
-        let public_rate_limit_per_minute = parse_u32_env(
+        let public_rate_limit_per_minute = parse_env::<u32>(
             "PUBLIC_RATE_LIMIT_PER_MINUTE",
             DEFAULT_PUBLIC_RATE_LIMIT_PER_MINUTE,
         )?
         .max(1);
-        let api_rate_limit_per_minute = parse_u32_env(
+        let api_rate_limit_per_minute = parse_env::<u32>(
             "API_RATE_LIMIT_PER_MINUTE",
             DEFAULT_API_RATE_LIMIT_PER_MINUTE,
         )?
@@ -540,7 +540,7 @@ fn parse_vault_config() -> Result<VaultConfig, String> {
         .map(|u| u.trim_end_matches('/').to_owned());
     let api_key = get_secret_or_env("VAULT_API_KEY")?;
     let signing_secret = get_secret_or_env("VAULT_SIGNING_SECRET")?;
-    let timeout_secs = u64::try_from(parse_i64_env("VAULT_TIMEOUT_SECONDS", 10)?.clamp(1, 60))
+    let timeout_secs = u64::try_from(parse_env::<i64>("VAULT_TIMEOUT_SECONDS", 10)?.clamp(1, 60))
         .map_err(|_| "Invalid VAULT_TIMEOUT_SECONDS".to_owned())?;
     let delete_hard = parse_bool_env("VAULT_DELETE_HARD", false)?;
     Ok(VaultConfig {
@@ -570,7 +570,7 @@ fn parse_probe_config() -> Result<ProbeConfig, String> {
         Some(raw) => Some(validate_origin("PROBE_ALLOWED_ORIGIN", &raw)?),
     };
     let token_ttl_secs =
-        u64::try_from(parse_i64_env("PROBE_TOKEN_TTL_SECONDS", 120)?.clamp(15, 900))
+        u64::try_from(parse_env::<i64>("PROBE_TOKEN_TTL_SECONDS", 120)?.clamp(15, 900))
             .map_err(|_| "Invalid PROBE_TOKEN_TTL_SECONDS".to_owned())?;
     let signing_secret = get_secret_or_env("PROBE_SIGNING_SECRET")?;
     Ok(ProbeConfig {
@@ -695,8 +695,8 @@ fn parse_strict_port(name: &str, raw: &str) -> Result<u16, String> {
 }
 
 fn parse_policy_config() -> Result<PolicyConfig, String> {
-    let default_link_ttl_hours = parse_i64_env("DEFAULT_LINK_TTL_HOURS", 24)?;
-    let max_link_ttl_hours = parse_i64_env("MAX_LINK_TTL_HOURS", 72)?;
+    let default_link_ttl_hours = parse_env::<i64>("DEFAULT_LINK_TTL_HOURS", 24)?;
+    let max_link_ttl_hours = parse_env::<i64>("MAX_LINK_TTL_HOURS", 72)?;
     if default_link_ttl_hours < 1 {
         return Err("DEFAULT_LINK_TTL_HOURS must be >= 1".to_owned());
     }
@@ -704,8 +704,8 @@ fn parse_policy_config() -> Result<PolicyConfig, String> {
         return Err("MAX_LINK_TTL_HOURS must be >= DEFAULT_LINK_TTL_HOURS".to_owned());
     }
 
-    let max_link_max_uses = parse_i32_env("MAX_LINK_MAX_USES", 1)?;
-    let default_link_max_uses = parse_i32_env("DEFAULT_LINK_MAX_USES", 1)?;
+    let max_link_max_uses = parse_env::<i32>("MAX_LINK_MAX_USES", 1)?;
+    let default_link_max_uses = parse_env::<i32>("DEFAULT_LINK_MAX_USES", 1)?;
     validate_zero_or_bounded_default(
         "DEFAULT_LINK_MAX_USES",
         default_link_max_uses,
@@ -713,8 +713,8 @@ fn parse_policy_config() -> Result<PolicyConfig, String> {
         max_link_max_uses,
     )?;
 
-    let max_whitelist_duration_days = parse_i32_env("MAX_WHITELIST_DURATION_DAYS", 0)?;
-    let default_whitelist_duration_days = parse_i32_env("DEFAULT_WHITELIST_DURATION_DAYS", 1)?;
+    let max_whitelist_duration_days = parse_env::<i32>("MAX_WHITELIST_DURATION_DAYS", 0)?;
+    let default_whitelist_duration_days = parse_env::<i32>("DEFAULT_WHITELIST_DURATION_DAYS", 1)?;
     validate_zero_or_bounded_default(
         "DEFAULT_WHITELIST_DURATION_DAYS",
         default_whitelist_duration_days,
@@ -722,17 +722,17 @@ fn parse_policy_config() -> Result<PolicyConfig, String> {
         max_whitelist_duration_days,
     )?;
 
-    let whitelist_cleanup_hour = parse_u32_env("WHITELIST_CLEANUP_HOUR", 5)?;
+    let whitelist_cleanup_hour = parse_env::<u32>("WHITELIST_CLEANUP_HOUR", 5)?;
     if whitelist_cleanup_hour > 23 {
         return Err("WHITELIST_CLEANUP_HOUR must be between 0 and 23".to_owned());
     }
-    let whitelist_cleanup_minute = parse_u32_env("WHITELIST_CLEANUP_MINUTE", 0)?;
+    let whitelist_cleanup_minute = parse_env::<u32>("WHITELIST_CLEANUP_MINUTE", 0)?;
     if whitelist_cleanup_minute > 59 {
         return Err("WHITELIST_CLEANUP_MINUTE must be between 0 and 59".to_owned());
     }
 
     let audit_log_retention_days =
-        parse_i64_env("AUDIT_LOG_RETENTION_DAYS", DEFAULT_AUDIT_LOG_RETENTION_DAYS)?;
+        parse_env::<i64>("AUDIT_LOG_RETENTION_DAYS", DEFAULT_AUDIT_LOG_RETENTION_DAYS)?;
     if audit_log_retention_days < 0 {
         return Err("AUDIT_LOG_RETENTION_DAYS must be >= 0 (0 disables pruning)".to_owned());
     }
@@ -784,37 +784,14 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn parse_u16_env(name: &str, default: u16) -> Result<u16, String> {
+fn parse_env<T>(name: &str, default: T) -> Result<T, String>
+where
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
     match env_non_empty(name) {
         Some(raw) => raw
-            .parse::<u16>()
-            .map_err(|err| format!("Invalid integer for {name}='{raw}': {err}")),
-        None => Ok(default),
-    }
-}
-
-fn parse_u32_env(name: &str, default: u32) -> Result<u32, String> {
-    match env_non_empty(name) {
-        Some(raw) => raw
-            .parse::<u32>()
-            .map_err(|err| format!("Invalid integer for {name}='{raw}': {err}")),
-        None => Ok(default),
-    }
-}
-
-fn parse_i32_env(name: &str, default: i32) -> Result<i32, String> {
-    match env_non_empty(name) {
-        Some(raw) => raw
-            .parse::<i32>()
-            .map_err(|err| format!("Invalid integer for {name}='{raw}': {err}")),
-        None => Ok(default),
-    }
-}
-
-fn parse_i64_env(name: &str, default: i64) -> Result<i64, String> {
-    match env_non_empty(name) {
-        Some(raw) => raw
-            .parse::<i64>()
+            .parse::<T>()
             .map_err(|err| format!("Invalid integer for {name}='{raw}': {err}")),
         None => Ok(default),
     }
