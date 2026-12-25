@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: rust
+    runs-on: e2e
     timeout-minutes: 45
     env:
       HEAD_SHA: ${{ github.sha }}

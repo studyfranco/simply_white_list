@@ -2,6 +2,10 @@
 
 FROM rust:slim AS builder
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends make \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /usr/src/simply_white_list
 
 # Cache dependency compilation first
