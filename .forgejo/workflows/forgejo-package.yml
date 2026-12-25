@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: e2e
+    runs-on: rust
     timeout-minutes: 45
     env:
       HEAD_SHA: ${{ github.sha }}
@@ -29,6 +29,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          command -v cargo-audit >/dev/null || cargo install --locked cargo-audit
           rm -f Cargo.lock && cargo generate-lockfile --quiet
           cargo audit --deny warnings
 

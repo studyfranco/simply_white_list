@@ -3,7 +3,8 @@ services:
     build: .
     container_name: simply-white-list
     restart: unless-stopped
-    user: "1129:1129"
+    # Rootless runtime user: override with PUID/PGID env vars to match host ./data ownership.
+    user: "${PUID:-1129}:${PGID:-1129}"
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
@@ -14,7 +15,7 @@ services:
     ports:
       - "3004:3004"
     volumes:
-      # Ensure ./data is owned by UID/GID 1129:1129 so SQLite can write DB/WAL/SHM files.
+      # Ensure ./data is owned by the configured user: UID/GID so SQLite can write DB/WAL/SHM files.
       - ./data:/app/data
     networks:
       - isolate

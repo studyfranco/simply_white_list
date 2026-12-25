@@ -6,6 +6,8 @@ A Rust (`axum` + `sea-orm`) invitation-link firewall self-registration service f
 
 Operators (or delegated services using Daughter API keys) generate time-limited, usage-bounded invitation links scoped to specific `whitelist` groups in `simply_ip_vault`. When a guest opens a link and enters their name ("What is your name?"), the service detects their IPv4 (as `/32`) and IPv6 (normalized to `/64`), registers the addresses into the linked Vault whitelist group with full audit attribution, reveals the welcome message only after registration succeeds, and automatically removes temporary whitelist entries from the Vault via a daily scheduled cleanup sweep.
 
+![Simply White List architecture](docs/assets/architecture.svg)
+
 ---
 
 ## Core Features
@@ -36,7 +38,7 @@ Operators (or delegated services using Daughter API keys) generate time-limited,
   - All `/api/*` calls require `X-API-Key`, `X-Timestamp` (±300s, raw string signed), and `X-Signature-256` (`sha256=HMAC(secret, "METHOD\nPATH_AND_QUERY\nTIMESTAMP\nRAW_BODY")`) with binary-digest anti-replay (`2 * max_age` retention + `5xx` `unrecord`), per-IP rate limiting, and optional `bound_ips` CIDR/hostname ACLs.
 - **SQL-Agnostic Persistence & Encrypted Secrets**
   - Built on `SeaORM` (`sqlite` WAL two-phase startup + `Immediate` write transactions, `postgres`, and `mysql` drivers compiled in).
-  - Stored signing secrets and shareable link tokens are encrypted at rest with `XChaCha20-Poly1305` when `WHITELIST_ENCRYPTION_KEY` is configured (`64` hex characters) and verified at boot via `check_key_canary`. Container runs non-root (`UID/GID 1129:1129`).
+  - Stored signing secrets and shareable link tokens are encrypted at rest with `XChaCha20-Poly1305` when `WHITELIST_ENCRYPTION_KEY` is configured (`64` hex characters) and verified at boot via `check_key_canary`. Container image is rootless-compatible (no hardcoded `USER` in `Dockerfile`; configured via `user:` in `docker-compose.yml`).
 - **KDE Plasma Dark WebUI (`/`)**
   - Vanilla HTML/CSS/JS administrative console supporting Whitelist Links, Vault Expirations (Master-only manual revocation & cleanup trigger), API Keys, Audit Logs, and Settings, plus reverse-proxy subpath detection.
 
@@ -147,7 +149,6 @@ See also:
 ---
 
 ## Last Update
-2026-12-15
-- Reorganized durable documentation under indexed [`docs/INDEX.md`](docs/INDEX.md) (`docs/specs/`, `docs/contracts/`, `docs/architecture/`) keeping only [`README.md`](README.md) and [`AGENT.MD`](AGENT.MD) at repository root.
-- Added STDD v1.3.0 specification ([`docs/specs/FEATURES.md`](docs/specs/FEATURES.md), [`docs/contracts/UI_CONTRACT.md`](docs/contracts/UI_CONTRACT.md)), AST traceability gate ([`scripts/verify_req_traceability.sh`](scripts/verify_req_traceability.sh)), strictly black-box API + Chromium CDP acceptance suite (`tests_blackbox/`), and multi-stage CI workflow (`.github/workflows/ci.yml`).
-- Aligned WebUI `.identity-pill`, opacity-only `fadeIn`, and elevated modal/login Breeze Dark surfaces (`#383e45` / `#565b63`).
+2026-12-25
+- Aligned `Dockerfile` to `rust:slim` builder and `docker-baseimages-debian:testing-minimal` runtime with no base-image `@sha256:` digests and no hardcoded `USER` (rootless-compatible via `user: "${PUID:-1129}:${PGID:-1129}"` in `docker-compose.yml`).
+- Added SVG architecture and network boundary diagram (`docs/assets/architecture.svg`) referenced from `README.md`.

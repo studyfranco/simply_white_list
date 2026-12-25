@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-bookworm AS builder
+FROM rust:slim AS builder
 
 WORKDIR /usr/src/simply_white_list
 
@@ -14,21 +14,19 @@ COPY src ./src
 COPY static ./static
 RUN cargo build --release
 
-FROM debian:bookworm-slim AS runtime
+FROM docker-baseimages-debian:testing-minimal AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 1129 --system appuser \
-    && useradd --uid 1129 --gid 1129 --system --create-home --shell /usr/sbin/nologin appuser
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-RUN mkdir -p /app/data && chown -R 1129:1129 /app
+RUN mkdir -p /app/data && chmod 0755 /app /app/data
 
 COPY --from=builder /usr/src/simply_white_list/target/release/simply_white_list /usr/local/bin/simply_white_list
 COPY --from=builder /usr/src/simply_white_list/static /app/static
 
-USER 1129:1129
+# Rootless-compatible image: no hardcoded USER; set `user:` in docker-compose.yml.
 
 ENV BIND_HOST=0.0.0.0 \
     PORT=3004 \
