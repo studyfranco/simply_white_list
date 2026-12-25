@@ -14,7 +14,7 @@ COPY src ./src
 COPY static ./static
 RUN cargo build --release
 
-FROM docker-baseimages-debian:testing-minimal AS runtime
+FROM ghcr.io/studyfranco/docker-baseimages-debian:testing-minimal AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
