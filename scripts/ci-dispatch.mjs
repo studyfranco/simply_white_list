@@ -146,10 +146,10 @@ const ALL_LAYER1_CONTEXTS = [
 const ZERO_SHA = '0000000000000000000000000000000000000000';
 // Keep these regexes strictly synced with `on.push.paths` in .forgejo/workflows/ci-*.yml.
 const DOC_ONLY_RE = /^(?:README\.md|AGENT\.MD|docs\/.*|.*\.md|[^/]+\.svg)$/;
-const RUST_FMT_RE = /^(?:src\/|tests\/|Cargo\.toml$|Cargo\.lock$|\.cargo\/|vendor\/|\.forgejo\/workflows\/|\.github\/workflows\/|scripts\/|Dockerfile)/;
-const AUDIT_RE = /^(?:src\/|tests\/|Cargo\.toml$|Cargo\.lock$|\.cargo\/|vendor\/|\.forgejo\/workflows\/|\.github\/workflows\/|scripts\/|Dockerfile|docker-compose\.yml$|\.githooks\/|README\.md$|AGENT\.MD$|docs\/|.*\.md$|[^/]+\.svg$)/;
+const RUST_FMT_RE = /^(?:src\/|tests\/|Cargo\.toml$|Cargo\.lock$|\.cargo\/|\.forgejo\/workflows\/|\.github\/workflows\/|scripts\/|Dockerfile)/;
+const AUDIT_RE = /^(?:src\/|tests\/|Cargo\.toml$|Cargo\.lock$|\.cargo\/|\.forgejo\/workflows\/|\.github\/workflows\/|scripts\/|Dockerfile|docker-compose\.yml$|\.githooks\/|README\.md$|AGENT\.MD$|docs\/|.*\.md$|[^/]+\.svg$)/;
 const WEB_RE = /^(?:static\/|public\/|frontend\/|.*\.html$|.*\.css$|.*\.js$|scripts\/ci-dispatch\.mjs$|tests_blackbox\/|\.forgejo\/workflows\/|\.github\/workflows\/)/;
-const RUST_BUILD_RE = /^(?:src\/|tests\/|static\/|tests_blackbox\/|Cargo\.toml$|Cargo\.lock$|\.cargo\/|vendor\/|\.forgejo\/workflows\/|\.github\/workflows\/|scripts\/|Dockerfile)/;
+const RUST_BUILD_RE = /^(?:src\/|tests\/|static\/|tests_blackbox\/|Cargo\.toml$|Cargo\.lock$|\.cargo\/|\.forgejo\/workflows\/|\.github\/workflows\/|scripts\/|Dockerfile)/;
 
 function resolveExpectedPeers() {
   if (waitCtxs.length > 0) {

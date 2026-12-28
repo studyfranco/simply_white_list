@@ -13,6 +13,7 @@ use time::OffsetDateTime;
 use super::{
     m20261115_000001_initial_schema as initial,
     m20261118_000002_grant_group_id_and_audit_indexes as grant_indexes,
+    m20261228_000001_normalize_sqlite_rfc3339_z as normalize_sqlite_z,
 };
 
 mod history {
@@ -34,6 +35,8 @@ mod history {
 
 const INITIAL: &str = "m20261115_000001_initial_schema";
 const GRANT_INDEXES: &str = "m20261118_000002_grant_group_id_and_audit_indexes";
+const NORMALIZE_SQLITE_Z: &str = "m20261228_000001_normalize_sqlite_rfc3339_z";
+const MIGRATIONS: [&str; 3] = [INITIAL, GRANT_INDEXES, NORMALIZE_SQLITE_Z];
 
 pub(crate) async fn run(db: &DatabaseConnection) -> Result<(), DbErr> {
     if db.get_database_backend() == DbBackend::MySql {
@@ -50,7 +53,7 @@ pub(crate) async fn run(db: &DatabaseConnection) -> Result<(), DbErr> {
             .await?;
         let schema = SchemaRunner(&tx);
         install_history(&schema).await?;
-        for version in [INITIAL, GRANT_INDEXES] {
+        for version in MIGRATIONS {
             if !is_applied(&tx, version).await? {
                 apply(&schema, version).await?;
                 record(&tx, version).await?;
@@ -63,7 +66,7 @@ pub(crate) async fn run(db: &DatabaseConnection) -> Result<(), DbErr> {
 async fn migrate_mysql(db: &DatabaseConnection) -> Result<(), DbErr> {
     let schema = SchemaRunner(db);
     install_history(&schema).await?;
-    for version in [INITIAL, GRANT_INDEXES] {
+    for version in MIGRATIONS {
         if !is_applied(db, version).await? {
             apply(&schema, version).await?;
             let tx = db.begin().await?;
@@ -95,6 +98,7 @@ async fn apply(
     match version {
         INITIAL => initial::up(schema).await,
         GRANT_INDEXES => grant_indexes::up(schema).await,
+        NORMALIZE_SQLITE_Z => normalize_sqlite_z::up(schema).await,
         _ => Err(DbErr::Custom(format!(
             "Unknown migration version {version}"
         ))),
@@ -111,9 +115,13 @@ async fn record(db: &impl ConnectionTrait, version: &str) -> Result<(), DbErr> {
     Ok(())
 }
 
-pub(super) struct SchemaRunner<'a, C>(&'a C);
+pub(super) struct SchemaRunner<'a, C>(pub(super) &'a C);
 
 impl<C: ConnectionTrait> SchemaRunner<'_, C> {
+    pub(super) fn conn(&self) -> &C {
+        self.0
+    }
+
     pub(super) fn get_database_backend(&self) -> DbBackend {
         self.0.get_database_backend()
     }
@@ -189,7 +197,7 @@ mod tests {
     async fn rerunning_preserves_existing_migration_history() {
         let db = crate::db::connect("sqlite::memory:").await.unwrap();
         run(&db).await.unwrap();
-        for version in [INITIAL, GRANT_INDEXES] {
+        for version in MIGRATIONS {
             history::Entity::update(history::ActiveModel {
                 version: Set(version.to_owned()),
                 applied_at: Set(123),
@@ -199,7 +207,7 @@ mod tests {
             .unwrap();
         }
         let before = history::Entity::find().all(&db).await.unwrap();
-        assert_eq!(before.len(), 2);
+        assert_eq!(before.len(), MIGRATIONS.len());
         let index = "idx_audit_logs_api_key_prefix";
         assert!(has_index(&db, "audit_logs", index).await.unwrap());
         db.execute(&sea_orm::sea_query::Index::drop().name(index).to_owned())

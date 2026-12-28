@@ -23,15 +23,22 @@ if ! awk '
 fi
 
 rm -f Cargo.lock && cargo generate-lockfile --quiet
-cargo audit --deny warnings
+# cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
+cargo audit --deny warnings --ignore RUSTSEC-2026-0543
 bash -n scripts/test_e2e.sh
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py
 ./scripts/verify_req_traceability.sh
 
-# Cargo reports an unmatched package ID when the lockfile omits the crate entirely.
-if tree=$(cargo tree -i chrono 2>"$test_output"); then
+# Cargo reports an unmatched package ID when the lockfile/target graph omits the crate entirely.
+if tree=$(cargo tree --quiet --target all -i chrono 2>"$test_output"); then
     [[ -z "$tree" ]] || { echo "$tree" >&2; exit 1; }
 elif ! grep -Fq 'package ID specification `chrono` did not match any packages' "$test_output"; then
+    cat "$test_output" >&2
+    exit 1
+fi
+if tree=$(cargo tree --quiet -i arrow 2>"$test_output"); then
+    [[ -z "$tree" ]] || { echo "$tree" >&2; exit 1; }
+elif ! grep -Fq 'package ID specification `arrow` did not match any packages' "$test_output"; then
     cat "$test_output" >&2
     exit 1
 fi

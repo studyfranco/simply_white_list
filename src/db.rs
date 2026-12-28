@@ -269,7 +269,8 @@ mod tests {
             Query::insert()
                 .into_table(table.clone())
                 .columns([column.clone()])
-                .values_panic(["2026-11-15T05:00:00.001000001+00:00".into()])
+                // Upstream sea-orm 2.0.4 (sqlx-sqlite 0.9.1) encodes OffsetDateTime as RFC 3339 `Z`.
+                .values_panic(["2026-11-15T05:00:01Z".into()])
                 .values_panic([datetime!(2026-11-15 05:00:00.001 UTC).into()]),
         )
         .await
@@ -289,7 +290,7 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(
             records[0].try_get::<String>("", "instant").unwrap(),
-            "2026-11-15T05:00:00.001+00:00"
+            "2026-11-15T05:00:00.001Z"
         );
     }
 

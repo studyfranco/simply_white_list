@@ -248,7 +248,8 @@ if [ -z "$VAULT_DIR" ] || [ ! -f "$VAULT_DIR/Cargo.toml" ]; then
 fi
 log "Using real simply_ip_vault at: $VAULT_DIR"
 
-if ! (cd "$PROJECT_ROOT" && cargo generate-lockfile --quiet && cargo audit --deny warnings); then
+# cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
+if ! (cd "$PROJECT_ROOT" && cargo generate-lockfile --quiet && cargo audit --deny warnings --ignore RUSTSEC-2026-0543); then
     err "cargo audit failed!"
     exit 1
 fi

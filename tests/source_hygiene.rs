@@ -1686,7 +1686,7 @@ fn forbidden_dependency(source: &str) -> Option<&str> {
 
 #[test]
 fn retired_dependencies_and_local_offset_are_absent() {
-    let files = [PathBuf::from("Cargo.toml"), PathBuf::from("Cargo.lock")]
+    let files = [PathBuf::from("Cargo.toml")]
         .into_iter()
         .chain(files("src", &["rs"], true))
         .chain(
@@ -1702,7 +1702,24 @@ fn retired_dependencies_and_local_offset_are_absent() {
             file.display()
         );
     }
+    // `chrono` may appear uncompiled in Cargo.lock via cargo#10801 / sea-orm 2.0.4 weak edge;
+    // CI and pre-push verify `cargo tree --quiet --target all -i chrono` is strictly empty.
+    let lock = read(Path::new("Cargo.lock"));
+    let lock_forbidden = lock
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')))
+        .find(|word| {
+            matches!(
+                *word,
+                "sea-orm-migration" | "sea_orm_migration" | "local-offset"
+            )
+        });
+    assert_eq!(lock_forbidden, None, "Cargo.lock");
 }
+
+const ALLOWED_UNCOMPILED_ADVISORIES: &[&str] = &[
+    // cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
+    "RUSTSEC-2026-0543",
+];
 
 fn audit_suppression(source: &str) -> bool {
     let tokens = lex(source, Language::Toml);
@@ -1716,11 +1733,15 @@ fn audit_suppression(source: &str) -> bool {
                     .starts_with("RUSTSEC-"))
     }) || source
         .replace("\\\n", " ")
-        .split(['\'', '"', ' ', '\t', '\n', '='])
+        .split(['\'', '"', ' ', '\t', '\n', '=', ')', '(', ';'])
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .windows(2)
-        .any(|window| window[0] == "--ignore" && window[1].starts_with("RUSTSEC-"))
+        .any(|window| {
+            window[0] == "--ignore"
+                && window[1].starts_with("RUSTSEC-")
+                && !ALLOWED_UNCOMPILED_ADVISORIES.contains(&window[1])
+        })
 }
 
 #[test]
