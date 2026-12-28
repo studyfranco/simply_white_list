@@ -60,19 +60,22 @@ jobs:
       - name: Run pre-push checks and security audit
         run: ./scripts/pre_push.sh
 
-      - name: Verify banned chrono crate is absent
+      - name: Verify banned chrono and arrow crates are not compiled
         run: |
           set -euo pipefail
           [ -f Cargo.lock ] || cargo generate-lockfile --quiet
           err_file="$(mktemp)"
           trap 'rm -f -- "$err_file"' EXIT
-          if ! cargo tree -i chrono 2>"$err_file"; then
-            if ! grep -Fq 'package ID specification `chrono` did not match any packages' "$err_file"; then
-              cat "$err_file" >&2
-              exit 1
-            fi
-          else
-            echo "ERROR: banned crate chrono detected in dependency tree" >&2
+          if tree=$(cargo tree --quiet --target all -i chrono 2>"$err_file"); then
+            [[ -z "$tree" ]] || { echo "$tree" >&2; exit 1; }
+          elif ! grep -Fq 'package ID specification `chrono` did not match any packages' "$err_file"; then
+            cat "$err_file" >&2
+            exit 1
+          fi
+          if tree=$(cargo tree --quiet -i arrow 2>"$err_file"); then
+            [[ -z "$tree" ]] || { echo "$tree" >&2; exit 1; }
+          elif ! grep -Fq 'package ID specification `arrow` did not match any packages' "$err_file"; then
+            cat "$err_file" >&2
             exit 1
           fi
 

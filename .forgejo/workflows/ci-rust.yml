@@ -152,10 +152,21 @@ jobs:
 
           LINK_CODE="$(curl -sS --max-time 30 "${curl_common[@]}" -o "$RESP_FILE" -w '%{http_code}' \
             -X POST "${PKG_API}/-/link/${REPO}")"
-          if [[ "$LINK_CODE" != "201" && "$LINK_CODE" != "200" && "$LINK_CODE" != "204" && "$LINK_CODE" != "409" ]]; then
-            echo "Failed to link CI package to repository (HTTP ${LINK_CODE}): $(head -c 512 "$RESP_FILE")" >&2
-            exit 1
-          fi
+          case "$LINK_CODE" in
+            200|201|204|409) ;;
+            400)
+              if grep -qiE 'already linked|invalid argument' "$RESP_FILE"; then
+                echo "POST link -> HTTP 400 (non-fatal link response): $(head -c 256 "$RESP_FILE")"
+              else
+                echo "Failed to link CI package to repository (HTTP ${LINK_CODE}): $(head -c 512 "$RESP_FILE")" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Failed to link CI package to repository (HTTP ${LINK_CODE}): $(head -c 512 "$RESP_FILE")" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Dispatch Layer 2 (CI E2E) if all peer checks passed
         if: success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
