@@ -1,45 +1,55 @@
-# syntax=docker/dockerfile:1
-
+# Build stage
 FROM rust:slim AS builder
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends make \
-    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
 
-WORKDIR /usr/src/simply_white_list
-
-# Cache dependency compilation first
+# Copy the source code
 COPY Cargo.toml ./
-RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src target/release/deps/simply_white_list*
+COPY src src
+COPY static static
 
-# Build application binary
-COPY src ./src
-COPY static ./static
+RUN set -x \
+    && apt update \
+    && DEBIAN_FRONTEND=noninteractive apt install -y build-essential ca-certificates pkg-config libssl-dev git make --no-install-recommends \
+    && apt clean autoclean -y \
+    && rm -rf /var/cache/* /var/lib/apt/lists/* /var/log/* /var/tmp/* /tmp/*
+
+# Build the release binary
 RUN cargo build --release
 
-FROM ghcr.io/studyfranco/docker-baseimages-debian:testing-minimal AS runtime
+# Runtime stage
+FROM ghcr.io/studyfranco/docker-baseimages-debian:testing-minimal
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
-    && rm -rf /var/lib/apt/lists/*
+RUN set -x \
+    && apt update \
+    && apt dist-upgrade -y \
+    && DEBIAN_FRONTEND=noninteractive apt install -y ca-certificates curl tzdata --no-install-recommends \
+    && apt autopurge -yy \
+    && apt clean autoclean -y \
+    && rm -rf /var/cache/* /var/lib/apt/lists/* /var/log/* /var/tmp/* /tmp/* \
+    && mkdir -p /app /app/data \
+    && chmod 0755 /app /app/data
 
 WORKDIR /app
-RUN mkdir -p /app/data && chmod 0755 /app /app/data
 
-COPY --from=builder /usr/src/simply_white_list/target/release/simply_white_list /usr/local/bin/simply_white_list
-COPY --from=builder /usr/src/simply_white_list/static /app/static
+# Copy the binary and static files
+COPY --from=builder /app/target/release/simply_white_list /usr/local/bin/simply_white_list
+COPY static /app/static
 
-# Rootless-compatible image: no hardcoded USER; set `user:` in docker-compose.yml.
+# Expose API/Frontend port
+EXPOSE 3004
 
+# Default environment configuration
 ENV BIND_HOST=0.0.0.0 \
     PORT=3004 \
-    DATABASE_URL=sqlite:///app/data/simply_white_list.db?mode=rwc \
+    DATABASE_URL=sqlite://data/simply_white_list.db?mode=rwc \
     STATIC_DIR=/app/static \
     RUST_LOG=info,simply_white_list=info
 
-EXPOSE 3004
-
+# Readiness, not liveness.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD curl -fsS http://127.0.0.1:3004/ready || exit 1
 
-CMD ["/usr/local/bin/simply_white_list"]
+# Rootless-compatible image (no hardcoded USER): set `user:` in docker-compose.yml when running non-root.
+# Define command
+CMD ["simply_white_list"]
