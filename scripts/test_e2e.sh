@@ -248,11 +248,39 @@ if [ -z "$VAULT_DIR" ] || [ ! -f "$VAULT_DIR/Cargo.toml" ]; then
 fi
 log "Using real simply_ip_vault at: $VAULT_DIR"
 
-# cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
-if ! (cd "$PROJECT_ROOT" && cargo generate-lockfile --quiet && cargo audit --deny warnings --ignore RUSTSEC-2026-0543); then
-    err "cargo audit failed!"
+check_uncompiled() {
+    local label="$1"; shift
+    local out err_file err rc=0
+    err_file="$(mktemp)"
+    out="$(CARGO_TERM_COLOR=never "$@" 2>"$err_file")" || rc=$?
+    err="$(cat "$err_file")"
+    rm -f -- "$err_file"
+    if [[ "$rc" -eq 0 ]]; then
+        if [[ -n "$out" ]]; then
+            echo "Forbidden dependency '${label}' detected in dependency tree:" >&2
+            echo "$out" >&2
+            exit 1
+        fi
+        if [[ "$err" != *"warning: nothing to print."* ]]; then
+            echo "Unexpected empty output from '$*' (stderr: $err)" >&2
+            exit 1
+        fi
+    elif [[ "$rc" -ne 101 || "$err" != *"did not match any packages"* ]]; then
+        echo "Unexpected '$*' failure (exit ${rc}): $err" >&2
+        exit 1
+    fi
+}
+(
+    cd "$PROJECT_ROOT" || exit 1
+    [ -f Cargo.lock ] || cargo generate-lockfile --quiet
+    check_uncompiled chrono cargo tree --prefix none --format '{p}' --target all -i chrono
+    check_uncompiled arrow cargo tree --prefix none --format '{p}' --target all -i arrow
+    # cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
+    cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+) || {
+    err "cargo tree / cargo audit failed!"
     exit 1
-fi
+}
 PASS_COUNT=$((PASS_COUNT + 1))
 log "${GREEN}[PASS]${RESET} cargo audit passed cleanly"
 

@@ -1703,7 +1703,8 @@ fn retired_dependencies_and_local_offset_are_absent() {
         );
     }
     // `chrono` may appear uncompiled in Cargo.lock via cargo#10801 / sea-orm 2.0.4 weak edge;
-    // CI and pre-push verify `cargo tree --quiet --target all -i chrono` is strictly empty.
+    // CI and pre-push verify `cargo tree --prefix none --format '{p}' --target all -i {chrono,arrow}`
+    // are strictly uncompiled via check_uncompiled().
     let lock = read(Path::new("Cargo.lock"));
     let lock_forbidden = lock
         .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')))
@@ -1714,6 +1715,43 @@ fn retired_dependencies_and_local_offset_are_absent() {
             )
         });
     assert_eq!(lock_forbidden, None, "Cargo.lock");
+}
+
+#[test]
+fn uncompiled_crate_guards_are_present_in_every_gate() {
+    let required_snippets = [
+        "[ -f Cargo.lock ] || cargo generate-lockfile --quiet",
+        "check_uncompiled()",
+        "CARGO_TERM_COLOR=never",
+        "warning: nothing to print.",
+        "did not match any packages",
+        "101",
+        "check_uncompiled chrono cargo tree --prefix none --format '{p}' --target all -i chrono",
+        "check_uncompiled arrow cargo tree --prefix none --format '{p}' --target all -i arrow",
+    ];
+    for path in [
+        ".forgejo/workflows/ci-audit.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/docker-publish.yml",
+        "scripts/pre_push.sh",
+        "scripts/test_e2e.sh",
+    ] {
+        let content = read(Path::new(path));
+        for snippet in required_snippets {
+            assert!(
+                content.contains(snippet),
+                "{path} missing required guard snippet: {snippet}"
+            );
+        }
+        let fn_start = content
+            .find("check_uncompiled()")
+            .expect("check_uncompiled present");
+        let fn_body = &content[fn_start..fn_start.saturating_add(750).min(content.len())];
+        assert!(
+            !fn_body.contains("2>&1"),
+            "{path} must keep stdout and stderr separated in check_uncompiled()"
+        );
+    }
 }
 
 const ALLOWED_UNCOMPILED_ADVISORIES: &[&str] = &[

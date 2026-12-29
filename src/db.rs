@@ -295,6 +295,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sqlite_offset_datetime_matches_rfc3339_z_encoding() {
+        use sea_orm::ConnectionTrait;
+        use sea_orm::sea_query::{Alias, ColumnDef, Query, Table};
+        use time::format_description::well_known::Rfc3339;
+        use time::macros::datetime;
+
+        let db = connect("sqlite::memory:").await.unwrap();
+        let table = Alias::new("rfc3339_check");
+        let id_col = Alias::new("id");
+        let ts_col = Alias::new("instant");
+        db.execute(
+            Table::create()
+                .table(table.clone())
+                .col(ColumnDef::new(id_col.clone()).integer().not_null())
+                .col(ColumnDef::new(ts_col.clone()).timestamp_with_time_zone()),
+        )
+        .await
+        .unwrap();
+
+        let cases = [
+            (
+                1_i32,
+                Some(datetime!(2026-11-15 05:00:00 UTC)),
+                Some("2026-11-15T05:00:00Z"),
+            ),
+            (
+                2_i32,
+                Some(datetime!(2026-11-15 05:00:00.001 UTC)),
+                Some("2026-11-15T05:00:00.001Z"),
+            ),
+            (
+                3_i32,
+                Some(datetime!(2026-11-15 05:00:00.120 UTC)),
+                Some("2026-11-15T05:00:00.12Z"),
+            ),
+            (4_i32, None, None),
+        ];
+
+        for (id, value, expected) in cases {
+            if let Some(dt) = value {
+                assert_eq!(dt.format(&Rfc3339).unwrap().as_str(), expected.unwrap());
+            }
+            db.execute(
+                Query::insert()
+                    .into_table(table.clone())
+                    .columns([id_col.clone(), ts_col.clone()])
+                    .values_panic([id.into(), value.into()]),
+            )
+            .await
+            .unwrap();
+        }
+
+        let rows = db
+            .query_all(
+                Query::select()
+                    .columns([id_col.clone(), ts_col.clone()])
+                    .from(table)
+                    .order_by(id_col, sea_orm::sea_query::Order::Asc),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(rows.len(), cases.len());
+        for (row, (_, _, expected)) in rows.iter().zip(cases.iter()) {
+            let stored: Option<String> = row.try_get("", "instant").unwrap();
+            assert_eq!(stored.as_deref(), *expected);
+        }
+    }
+
+    #[tokio::test]
     async fn two_phase_file_sqlite_enables_wal_and_indexes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("wal_test.db");
