@@ -2,7 +2,7 @@ name: CI Web
 
 on:
   push:
-    branches: [master, main]
+    branches: [master]
     paths:
       - 'static/**'
       - 'public/**'
@@ -15,7 +15,7 @@ on:
       - '.forgejo/workflows/**'
       - '.github/workflows/**'
   pull_request:
-    branches: [master, main]
+    branches: [master]
     paths:
       - 'static/**'
       - 'public/**'

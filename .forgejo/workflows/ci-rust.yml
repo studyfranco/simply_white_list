@@ -2,7 +2,7 @@ name: CI Rust
 
 on:
   push:
-    branches: [master, main]
+    branches: [master]
     paths:
       - 'src/**'
       - 'tests/**'
@@ -16,7 +16,7 @@ on:
       - 'scripts/**'
       - 'Dockerfile*'
   pull_request:
-    branches: [master, main]
+    branches: [master]
     paths:
       - 'src/**'
       - 'tests/**'

@@ -2,7 +2,7 @@ name: CI Audit
 
 on:
   push:
-    branches: [master, main]
+    branches: [master]
     paths:
       - 'src/**'
       - 'tests/**'
@@ -22,7 +22,7 @@ on:
       - 'docs/**/*.svg'
       - '*.svg'
   pull_request:
-    branches: [master, main]
+    branches: [master]
     paths:
       - 'src/**'
       - 'tests/**'
@@ -123,11 +123,14 @@ jobs:
           }
           check_uncompiled chrono cargo tree --prefix none --format '{p}' --target all -i chrono
           check_uncompiled arrow cargo tree --prefix none --format '{p}' --target all -i arrow
+          check_uncompiled chrono-tz cargo tree --prefix none --format '{p}' --target all -i chrono-tz
+          check_uncompiled sea-orm-migration cargo tree --prefix none --format '{p}' --target all -i sea-orm-migration
+          check_uncompiled tokio-cron-scheduler cargo tree --prefix none --format '{p}' --target all -i tokio-cron-scheduler
           # cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
           cargo audit --deny warnings --ignore RUSTSEC-2026-0543
 
       - name: Dispatch Layer 2 (CI E2E) if all peer checks passed
-        if: success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
+        if: success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/master' || github.ref_type == 'tag')
         env:
           API_TOKEN: ${{ github.token }}
           REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}

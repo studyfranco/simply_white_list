@@ -7,7 +7,7 @@ name: Docker
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ "master" ]
     # Publish semver tags as releases.
     tags: [ 'v*.*.*' ]
     paths-ignore:
@@ -17,7 +17,7 @@ on:
       - '**/*.md'
       - 'docs/**/*.svg'
   pull_request:
-    branches: [ "main", "master" ]
+    branches: [ "master" ]
     paths-ignore:
       - 'README.md'
       - 'AGENT.MD'
@@ -113,6 +113,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Normalize image name
+        env:
+          RAW_IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          IMAGE_NAME_LC="$(printf '%s' "$RAW_IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          [[ "$IMAGE_NAME_LC" =~ ^[a-z0-9._-]+/[a-z0-9._-]+$ ]] || { echo "Invalid IMAGE_NAME: $IMAGE_NAME_LC" >&2; exit 1; }
+          echo "IMAGE_NAME=${IMAGE_NAME_LC}" >> "$GITHUB_ENV"
+
       # Set up BuildKit Docker container builder to be able to build
       # multi-platform images and export cache
       # https://github.com/docker/setup-buildx-action
@@ -189,6 +198,15 @@ jobs:
           pattern: digests-*
           path: /tmp/digests
           merge-multiple: true
+
+      - name: Normalize image name
+        env:
+          RAW_IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          IMAGE_NAME_LC="$(printf '%s' "$RAW_IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          [[ "$IMAGE_NAME_LC" =~ ^[a-z0-9._-]+/[a-z0-9._-]+$ ]] || { echo "Invalid IMAGE_NAME: $IMAGE_NAME_LC" >&2; exit 1; }
+          echo "IMAGE_NAME=${IMAGE_NAME_LC}" >> "$GITHUB_ENV"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
